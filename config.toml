@@ -1,0 +1,52 @@
+[server]
+host = "127.0.0.1"
+# 配信プラットフォームの 17863 / engine の 17865 とは別のポート。
+port = 17963
+queue_limit = 10
+
+[duplex]
+enabled = true
+engine_host = "127.0.0.1"
+engine_port = 17965
+
+grace_chunks = 4
+provisional_grace_chunks = 2
+partial_draft_after_s = 1.5
+tokens_per_second = 6.25
+draft_tokens_per_second = 16.0
+max_tokens = 48
+
+# bnb-4bit target + 通常 assistant の MTP（S7 の k=2 + prime）。
+mtp_enabled = true
+mtp_k = 2
+mtp_assistant_dir = "~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it-assistant"
+
+history_turns = 4
+summary_max_chars = 400
+
+ack_enabled = true
+ack_phrases = ["ん？", "あら？", "なあに？", "どうしたの？", "ん、なあに？", "こぶたちゃん？"]
+keep_clauses = 4
+keep_clause_min_logprob = -0.9
+
+asr_model = "parakeet-tdt_ctc-0.6b-ja:q4_k"
+asr_device = "cpu"
+asr_threads = 4
+min_free_vram_gib = 20
+
+atd_quant = "4bit"
+atd_dir = "~/env2/work/aituber-fullduplex/models/realtime1-mini-atd"
+gemma_dir = "~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it"
+speech_binary = "~/GPU/EvenHub-app/speech.cpp/build/speech"
+speech_model = "irodori-tts:q8_0"
+speech_device = "gpu"
+speech_steps = 24
+speech_seed = 42
+# ロゼの参照音声を使う場合は assets/reference.wav へコピーし、下行を有効にする。
+# speech_reference = "assets/reference.wav"
+mic_gate_while_playing = false
+
+persona = """
+知的で快活、少し勝ち気なツンデレ少女。視聴者の話をよく聞いて、短く歯切れよく返します。
+わからないことは聞き返し、話を遮られたら素直に受け止めて答え直します。
+"""

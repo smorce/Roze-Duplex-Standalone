@@ -1,0 +1,2201 @@
+"""Full-duplex の常駐エンジン（WSL2 側）。
+
+マイク音声（16kHz mono Int16）を受け取り、ATD で発話の区切り・割り込み・相づちを判定し、
+Gemma 4 E4B の KV キャッシュへ 480ms tick で音声を追記しながら返答を生成する。
+文節ごとに speech.cpp の常駐 worker（GPU）で合成し、WAV をスタンドアロンサーバーへ送る。
+
+サーバーとは 127.0.0.1:17965 の TCP に 1 行 1 JSON で繋ぐ。
+torch は使う場所でだけ import するので、
+このファイルは標準ライブラリだけで読み込める（方針の単体テスト用）。
+
+usage:
+  ~/env2/work/aituber-fullduplex/.venv/bin/python duplex_engine.py --config config.toml
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import logging
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import wave
+from pathlib import Path
+
+log = logging.getLogger('duplex-engine')
+
+SR = 16000                 # マイクのサンプルレート（ブラウザ側でこのレートに変換して送る）
+ATD_CHUNK = 5120           # 320ms
+GEMMA_TICK = 7680          # 480ms = 12 audio soft token
+GEMMA_WINDOW = int(5.76 * SR)
+
+# ATD のイベント名（fishaudio/realtime1-mini-atd の 8 クラス）
+TAKEN = '<|user_turn_taken|>'
+RESUMED = '<|user_turn_resumed|>'
+END = '<|user_turn_end|>'
+EAGER = '<|user_turn_end_eager|>'
+BACKCHANNEL = '<|user_backchannel|>'
+BACKGROUND = ('<|background_user_silent|>', '<|background_user_speak|>', '<|background_third_party|>')
+
+CLAUSE_END = re.compile(r'[。、！？!?\n]')
+TAG = re.compile(r'\[([a-z_]{1,20})\]')
+PARTIAL_TAG = re.compile(r'\[[a-z_]{0,20}$')
+
+# 割り込み直後に返す短い相づち。毎回同じにならないよう、起動時に全部合成して順番に使う。
+DEFAULT_ACK_PHRASES = (
+    'ん？',
+    'あら？',
+    'なあに？',
+    'どうしたの？',
+    'ん、なあに？',
+    'こぶたちゃん？',
+)
+
+# 割り込み後の答え直しで、訂正音声のあとに置く短い cue。
+# 4bit モデルは前置きを並べがちなので、変更点を最初に言わせる。
+CORRECTION_CUE = ('\n（割り込まれた訂正を踏まえて、変更された内容を最初に短く言い、'
+                  'それから1文で答え直します。前置きは不要）')
+
+
+def strip_tags(text, gestures):
+    """読み上げ用に身ぶりタグを除く（既存 GestureTagFilter と同じく登録外も捨てる）。
+
+    gestures は呼び出し側との互換のために受け取るだけで、判定には使わない。
+    """
+    return TAG.sub('', text)
+
+
+def trim_partial_tag(text):
+    """生成が max_tokens で切れたときの、閉じていない身ぶりタグを落とす。"""
+    return PARTIAL_TAG.sub('', text)
+
+
+def split_clauses(text, flush=False):
+    """生成中の文を読み上げの単位に分ける。戻りは (確定した文節のリスト, 残り)。"""
+    clauses, start = [], 0
+    for match in CLAUSE_END.finditer(text):
+        end = match.end()
+        piece = text[start:end].strip()
+        if piece:
+            clauses.append(piece)
+        start = end
+    rest = text[start:]
+    if flush and rest.strip():
+        clauses.append(rest.strip())
+        rest = ''
+    return clauses, rest
+
+
+def summarize_turn(turn, width=40):
+    """古いターンを、キャッシュに載せられる短いテキストへ畳む（抽出要約）。"""
+    user = (turn.get('user') or '（音声）').replace('\n', ' ')[:width]
+    assistant = (turn.get('assistant') or '').replace('\n', ' ')[:width]
+    return 'ユーザー『%s』→ロゼ『%s』' % (user, assistant)
+
+
+FILLER_PREFIXES = ('うーん', 'うん', 'そうね', 'そうか', 'ええと', 'えっと', 'あの', 'その',
+                   'じゃあ', 'それで', 'はい', 'ふふ', 'まあ', 'なるほど')
+
+
+def is_substantive(text):
+    """相づち・つなぎ言葉だけの文節かどうか（残しても読み上げを先延ばしするだけのもの）。"""
+    core = text.strip('。、！？!?… \n「」')
+    if len(core) >= 10:
+        return True
+    return not any(core.startswith(prefix) for prefix in FILLER_PREFIXES)
+
+
+def chat_message(role, text, *, turn=0, reply=0, kind=''):
+    """操作画面のチャット欄へ出す 1 行（engine → server → ブラウザで同じ形を使う）。"""
+    return {'type': 'chat', 'role': role, 'text': text, 'turn': turn, 'reply': reply,
+            'kind': kind}
+
+
+class TurnPolicy:
+    """ATD のイベントから「いつ確定するか・いつ止めるか」だけを決める（音声モデルに依存しない）。"""
+
+    def __init__(self, grace_chunks=4):
+        self.grace_chunks = grace_chunks
+        self.end_pending = None   # 誤 end の猶予中なら、その chunk 番号
+        self.grace_cancelled = 0
+        self.barge_ins = 0
+        self.backchannels = 0
+
+    def reset(self):
+        self.end_pending = None
+
+    def on_event(self, event, *, chunk, mode, playing):
+        """戻り値は 'finalize' / 'barge_in' / 'backchannel' / None。
+
+        mode は ATD が見る状態（'user' か 'model'）。誤 end の取消しは user の間だけ行う。
+        """
+        if event == END:
+            if mode == 'user':
+                self.end_pending = chunk
+            return None
+        if event in (TAKEN, RESUMED):
+            if mode == 'user':
+                if self.end_pending is not None:
+                    # 途中の沈黙で出た end を、話し続けた合図で取り消す（S2 の 1.28s grace）。
+                    log.info('end cancelled by %s (chunk %d)', event, chunk)
+                    self.end_pending = None
+                    self.grace_cancelled += 1
+                return None
+            if mode == 'model':
+                self.barge_ins += 1
+                return 'barge_in'
+            return None
+        if event == BACKCHANNEL:
+            # 相づちでは止めない・確定もしない（生成を続ける）。
+            self.backchannels += 1
+            return 'backchannel'
+        return None
+
+    def due(self, chunk):
+        """猶予が満了して確定してよければ True（呼ぶと待ち状態を消す）。"""
+        if self.end_pending is None:
+            return False
+        if chunk - self.end_pending >= self.grace_chunks:
+            self.end_pending = None
+            return True
+        return False
+
+
+class ClauseSynthesizer:
+    """speech.cpp の常駐 worker で文節を合成する（再生はしない。送るのは WAV だけ）。"""
+
+    def __init__(self, binary, model, device='gpu', steps=24, reference=None, seed=42,
+                 threads=14, on_message=None, ack_phrases=None):
+        self.binary = os.path.expanduser(binary)
+        self.model = model
+        self.device = device
+        self.steps = steps
+        self.reference = os.path.expanduser(reference) if reference else None
+        self.seed = seed
+        self.threads = threads
+        self.q = queue.Queue()
+        self.lock = threading.Lock()
+        self.epoch = 0
+        self.serial = 0
+        self.stop = False
+        self.errors = []
+        self.timings = []
+        self.active_id = None
+        self.on_message = on_message
+        self.worker = None
+        self.sample_rate = 48000
+        self.startup_s = None
+        self.ack_phrases = list(ack_phrases or DEFAULT_ACK_PHRASES)
+        self.ack_wavs = []          # [(text, wav)]。起動時に合成して、割り込みで即返す。
+        self.ack_startup_s = None
+        self.thread = threading.Thread(target=self._synth_loop, daemon=True)
+
+    def start(self):
+        cmd = [self.binary, 'worker', self.model, '--device', self.device,
+               '--seed', str(self.seed), '--steps', str(self.steps)]
+        if self.reference:
+            cmd += ['--add-voice', 'reference=' + self.reference, '--voice', 'reference']
+        else:
+            cmd += ['--voice', 'none']
+        if self.device == 'cpu':
+            cmd += ['--threads', str(self.threads)]
+        t0 = time.perf_counter()
+        self.worker = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE)
+        line = self.worker.stdout.readline()
+        if not line:
+            err = self.worker.stderr.read().decode('utf-8', 'replace')[-800:]
+            raise RuntimeError('speech worker did not start: ' + err)
+        ready = json.loads(line.decode('utf-8'))
+        if ready.get('type') != 'ready':
+            raise RuntimeError('unexpected speech worker ready line: %r' % (ready,))
+        self.sample_rate = int(ready.get('model', {}).get('sample_rate', 48000))
+        self.startup_s = round(time.perf_counter() - t0, 3)
+        # 相づちは待ち時間を稼ぐためのものなので、起動時に合成しておく（再生時は送るだけ）。
+        t_ack = time.perf_counter()
+        for index, text in enumerate(self.ack_phrases):
+            wav, _timing = self._synthesize('ack_%d' % index, text, self.epoch)
+            if wav is not None:
+                self.ack_wavs.append((text, wav))
+        self.ack_startup_s = round(time.perf_counter() - t_ack, 3)
+        self.thread.start()
+
+    def commit(self, spoken, tagged, *, speculative=False):
+        """合成を予約する。spoken は読み上げる文（タグ除去済み）、tagged は身ぶりタグ付きの文。"""
+        with self.lock:
+            self.serial += 1
+            item = (self.serial, self.epoch, spoken, tagged, bool(speculative))
+        self.q.put(item)
+        return item[0]
+
+    def cancel(self):
+        with self.lock:
+            self.epoch += 1
+            active = self.active_id
+        while True:
+            try:
+                self.q.get_nowait()
+                self.q.task_done()
+            except queue.Empty:
+                break
+        # 合成中の id だけを取り消す（worker が待機中なら cancel は送らない）。
+        if active is not None:
+            self._send({'type': 'cancel', 'id': active})
+
+    def _send(self, obj):
+        proc = self.worker
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write((json.dumps(obj, ensure_ascii=False) + '\n').encode('utf-8'))
+            proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def _synth_loop(self):
+        while not self.stop:
+            try:
+                serial, epoch, spoken, tagged, speculative = self.q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            try:
+                with self.lock:
+                    if epoch != self.epoch:
+                        continue
+                wav, timing = self._synthesize('c%d_%d' % (serial, epoch), spoken, epoch)
+                if wav is None:
+                    log.warning('synthesis failed: %r (%s)', spoken[:40], self.errors[-1:] or '')
+                    continue
+                self.timings.append(timing)
+                log.info('synthesized %r audio=%ss ttfa=%sms', spoken[:40], timing['audio_s'],
+                         timing['ttfa_ms'])
+                self._emit({'type': 'clause', 'seq': serial, 'text': tagged,
+                            'spoken': spoken, 'speculative': speculative,
+                            'wav': base64.b64encode(wav).decode('ascii'), **timing})
+            except Exception:  # noqa: BLE001  1 文節の失敗で常駐を止めない
+                log.exception('synthesis loop failed')
+            finally:
+                self.q.task_done()
+
+    def _synthesize(self, req_id, text, epoch):
+        t0 = time.perf_counter()
+        ttfa = None
+        parts = []
+        with self.lock:
+            if epoch != self.epoch:
+                return None, None
+            self.active_id = req_id
+            # cancel と同じロックの中で送る（cancel が先なら epoch 不一致で送らない）。
+            self._send({'type': 'synthesize', 'id': req_id, 'text': text,
+                        'seed': self.seed, 'steps': self.steps})
+        try:
+            while True:
+                line = self.worker.stdout.readline()
+                if not line:
+                    self.errors.append('speech worker closed the connection')
+                    return None, None
+                try:
+                    msg = json.loads(line.decode('utf-8'))
+                except ValueError:
+                    continue
+                if msg.get('id') != req_id:
+                    continue
+                kind = msg.get('type')
+                if kind == 'chunk':
+                    if ttfa is None:
+                        ttfa = round((time.perf_counter() - t0) * 1000, 1)
+                    parts.append(base64.b64decode(msg['pcm']))
+                elif kind in ('end', 'error', 'cancelled'):
+                    if kind != 'end':
+                        if kind == 'error':
+                            self.errors.append(str(msg.get('error')))
+                        return None, None
+                    break
+        finally:
+            with self.lock:
+                if self.active_id == req_id:
+                    self.active_id = None
+        wav = self._wav(b''.join(parts))
+        return wav, dict(ttfa_ms=ttfa, synth_ms=round((time.perf_counter() - t0) * 1000, 1),
+                         audio_s=round((len(wav) - 44) / 2 / self.sample_rate, 2))
+
+    def _wav(self, pcm):
+        buf = io.BytesIO()
+        with wave.open(buf, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.sample_rate)
+            w.writeframes(pcm)
+        return buf.getvalue()
+
+    def _emit(self, message):
+        if self.on_message is not None:
+            self.on_message(message)
+
+    def close(self):
+        self.stop = True
+        self.thread.join(timeout=2)
+        proc = self.worker
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+class TranscriptWorker:
+    """確定したユーザー音声を、次のターンのテキスト履歴にする（音声トークンを畳む）。
+
+    speech.cpp の parakeet を 1 ターンごとに呼ぶ。応答の生成とは別スレッドなので、
+    返答の待ち時間には影響しない。ASR が失敗しても履歴に音声を残さないだけ。
+    """
+
+    def __init__(self, binary, model, device='cpu', threads=4, timeout=30):
+        self.binary = os.path.expanduser(binary)
+        self.model = model
+        self.device = device
+        self.threads = threads
+        self.timeout = timeout
+        self.q = queue.Queue(maxsize=4)
+        self.stop = False
+        self.errors = []
+        self.results = 0
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def submit(self, pcm, callback):
+        if not self.model or not pcm:
+            return False
+        try:
+            self.q.put_nowait((pcm, callback))
+            return True
+        except queue.Full:
+            return False
+
+    def _loop(self):
+        import tempfile
+        while not self.stop:
+            try:
+                pcm, callback = self.q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as handle:
+                    path = handle.name
+                with wave.open(path, 'wb') as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(SR)
+                    w.writeframes(pcm)
+                cmd = [self.binary, 'asr', self.model, '--format', 'text',
+                       '--device', self.device]
+                if self.device == 'cpu':
+                    cmd += ['--threads', str(self.threads)]
+                cmd.append(path)
+                env = dict(os.environ, HF_HUB_DISABLE_IMPLICIT_TOKEN='1')
+                out = subprocess.run(cmd, capture_output=True, timeout=self.timeout, env=env)
+                if out.returncode not in (0, 3):
+                    self.errors.append(out.stderr.decode('utf-8', 'replace')[-200:])
+                    continue
+                lines = out.stdout.decode('utf-8', 'replace').strip().splitlines()
+                text = lines[0].strip() if lines else ''
+                self.results += 1
+                log.info('transcript: %r', text[:80])
+                callback(text)
+            except Exception as exc:  # noqa: BLE001  ASR の失敗で会話を止めない
+                self.errors.append('%s: %s' % (type(exc).__name__, exc))
+                log.warning('transcript failed: %s', exc)
+            finally:
+                if path is not None:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                self.q.task_done()
+
+    def close(self):
+        self.stop = True
+        self.thread.join(timeout=2)
+
+
+class DuplexEngine:
+    """ATD の判定と Gemma の追記・生成をつなぐ。音声モデルは差し替えられる（単体テスト用）。"""
+
+    def __init__(self, atd, session, synth, send, *, grace_chunks=4, tick_samples=GEMMA_TICK,
+                 tokens_per_second=6.25, draft_tokens_per_second=16.0,
+                 mic_gate_while_playing=False, rollback_limit=320, ack_enabled=True,
+                 keep_clause_min_logprob=-0.9, keep_clauses=4,
+                 provisional_grace_chunks=2, partial_draft_after_s=1.5):
+        self.atd = atd
+        self.session = session
+        self.synth = synth
+        self.send = send
+        self.policy = TurnPolicy(grace_chunks)
+        self.tick_samples = tick_samples
+        # 生成の速さ。日本語の音声は 4〜7 token/s 程度なので、それに合わせる。
+        # マイクの到着とは切り離し、pump() を定期実行して進める（発話後にマイクが
+        # 止まっても返答が途中で止まらない）。
+        self.token_interval = 1.0 / tokens_per_second
+        # 投機生成（聞きながらのドラフト）は表に出ないので、素の decode 速度で進める。
+        self.draft_interval = 1.0 / max(0.1, draft_tokens_per_second)
+        self.next_token_at = None
+        self.mic_gate = mic_gate_while_playing
+        self.rollback_limit = rollback_limit
+        self.ack_enabled = ack_enabled
+        self.keep_clause_min_logprob = keep_clause_min_logprob
+        self.keep_clauses = keep_clauses
+        self.provisional_grace_chunks = provisional_grace_chunks
+        self.partial_draft_after_s = partial_draft_after_s
+        self.mode = 'idle'          # idle / user / model
+        self.playing = False
+        self.generation_done = False
+        self.chunk = 0
+        self.atd_buf = b''
+        self.fed = 0
+        self.tick_buf = b''
+        self.mic_tail = b''
+        self.interjection_buf = b''
+        self.collecting = False
+        self.correction_buf = b''
+        self.correction_pending = b''
+        self.correction_frozen = False
+        self.correction_end = None
+        self.eager_chunk = None
+        self.correction_rolled = False
+        self.correction_started = 0.0
+        self.partial_deadline = None
+        self.provisional = False
+        self.draft_active = False
+        self.draft_base = 0
+        self.ack_playing = False
+        self.ack_started = False
+        self.ack_since = 0.0
+        self.ack_text = ''
+        self.ack_dropped = 0
+        self.ack_index = 0
+        self.spec_wavs = {}
+        self.direct_seq = 0
+        self.kept_clauses = 0
+        self.dropped_clauses = 0
+        self.next_token_at = None
+        self.echo_dropped = 0
+        # 操作画面のチャット欄に出す番号。ターン（ユーザーの発話）と返答（答え直しごと）で、
+        # 遅れて届く文字起こしを正しい位置へ挿し込めるようにする。接続し直しても巻き戻さない。
+        self.chat_turn = 0
+        self.chat_reply = 0
+        self.chat_corrected = False
+
+    # ---- 状態 ----
+
+    def reset(self):
+        self.mode = 'idle'
+        self.playing = False
+        self.generation_done = False
+        self.chunk = 0
+        self.atd_buf = b''
+        self.fed = 0
+        self.tick_buf = b''
+        self.mic_tail = b''
+        self.interjection_buf = b''
+        self.collecting = False
+        self.correction_buf = b''
+        self.correction_pending = b''
+        self.correction_frozen = False
+        self.correction_end = None
+        self.eager_chunk = None
+        self.correction_rolled = False
+        self.correction_started = 0.0
+        self.partial_deadline = None
+        self.provisional = False
+        self.draft_active = False
+        self.draft_base = 0
+        self.ack_playing = False
+        self.ack_started = False
+        self.ack_since = 0.0
+        self.ack_text = ''
+        self.ack_dropped = 0
+        self.spec_wavs = {}
+        self.next_token_at = None
+        self.policy.reset()
+        self.session.reset()
+        self.atd.reset()
+
+    def set_playing(self, playing):
+        playing = bool(playing)
+        was_playing = self.playing
+        self.playing = playing
+        if playing and self.ack_playing and not self.ack_started:
+            self.ack_started = True
+        if was_playing and not playing and self.ack_playing:
+            # 相づちの再生が終わった。ただし clear(False)→ack(True) の False では止めない。
+            if self.ack_started or time.monotonic() - self.ack_since > 0.35:
+                self.ack_playing = False
+        if not self.playing and self.generation_done:
+            self.generation_done = False
+            self.mode = 'idle'
+            self.tick_buf = b''
+            self.interjection_buf = b''
+            self.collecting = False
+            self.correction_buf = b''
+            self.correction_pending = b''
+            self.provisional = False
+            self.draft_active = False
+            self.next_token_at = None
+
+    # ---- 入力 ----
+
+    def feed_mic(self, pcm):
+        """マイクの PCM（16kHz mono Int16LE）を 320ms chunk と 480ms tick に流す。"""
+        if not pcm:
+            return
+        if self.mic_gate and self.playing:
+            # 回り込み対策の逃げ道（既定 off）。切っている間は ATD に届けない。
+            self.echo_dropped += len(pcm)
+            return
+        self.atd_buf += pcm
+        while True:
+            # ATD の chunk 境界は一定ではない（先頭だけ 15ms の overhang を含む）。
+            take = self.atd.available_samples(self.chunk) - self.fed
+            if take <= 0 or len(self.atd_buf) < take * 2:
+                break
+            step, self.atd_buf = self.atd_buf[:take * 2], self.atd_buf[take * 2:]
+            self.fed += take
+            self._step_atd(step)
+        self._keep_tail(pcm)
+        self._feed_gemma()
+
+    def submit_text(self, text):
+        """テキスト発話を新しいターンとして Gemma・TTS・通常の会話履歴へ流す。"""
+        text = str(text or '').strip()
+        if not text or len(text) > 4000:
+            return False
+        if self.playing or self.mode != 'idle':
+            self.send({'type': 'interrupt', 'reason': 'text_input'})
+            self.synth.cancel()
+        # reset はモデルのテキスト履歴を保持し、進行中の音声 / KV cache だけを破棄する。
+        self.reset()
+        self.chat_turn += 1
+        self.chat_reply += 1
+        self.chat_corrected = False
+        self.chat_user(text, 'text')
+        self.session.start_text_turn(text)
+        self.mode = 'model'
+        self.generation_done = False
+        log.info('text turn committed (%d chars)', len(text))
+        self._generate(10)
+        self.next_token_at = time.monotonic() + self.token_interval
+        return True
+
+    def _keep_tail(self, pcm):
+        # 発話の始まりを取りこぼさないよう、直近 1.28s を保持しておく。
+        self.mic_tail = (self.mic_tail + pcm)[-int(1.28 * SR) * 2:]
+
+    def _step_atd(self, step):
+        result = self.atd.step(step, playing=self.playing)
+        event = getattr(result, 'decoded_token', None)
+        if self.generation_done and event in (TAKEN, RESUMED, END, EAGER):
+            # 返答は出し終えたが音声がまだ鳴っている間の発話。再生を止めて次の発話へ移る。
+            if self.playing:
+                self.send({'type': 'interrupt', 'reason': 'barge_in'})
+                self.synth.cancel()
+            self.generation_done = False
+            self._start_user_turn()
+            mode = 'user'
+        elif self.mode == 'idle' and event in (TAKEN, RESUMED, END, EAGER):
+            self._start_user_turn()
+            mode = 'user'
+        else:
+            mode = 'model' if (self.mode == 'model' and not self.generation_done) else 'user'
+        decision = self.policy.on_event(event, chunk=self.chunk, mode=mode, playing=self.playing)
+        if event and event not in BACKGROUND:
+            log.info('atd %s chunk=%d mode=%s', event, self.chunk, self.mode)
+            self.send({'type': 'turn', 'event': event, 'chunk': self.chunk,
+                       'playing': self.playing, 'mode': self.mode,
+                       'step_ms': round(getattr(result, 'step_ms', 0.0), 2)})
+        if self.collecting:
+            self._collect_correction(event, step)
+            self.chunk += 1
+            return
+        if decision == 'barge_in':
+            self._barge_in()
+        elif decision == 'backchannel':
+            # 相づちは生成・再生を続け、Gemma の音声ブロックにも混ぜない。
+            self.tick_buf = b''
+            self.interjection_buf = b''
+        if self.collecting:
+            # 割り込み直後の音声（taken の判定に使った chunk を含む）を訂正として溜める。
+            self._add_correction_audio(step)
+        elif self.mode == 'user':
+            self.tick_buf += step
+        elif (self.mode == 'model' and not self.generation_done
+              and self.session.generating and event != BACKCHANNEL):
+            # 返答中のマイクは、割り込み（taken）が来たときの訂正の先頭として
+            # 直近 2 秒だけ保持する。生成中の音声ブロックには入れない。
+            self.interjection_buf = (self.interjection_buf + step)[-int(2.0 * SR) * 2:]
+        else:
+            self.tick_buf = b''
+        if self.mode == 'user' and self.policy.due(self.chunk):
+            self._finalize_user()
+        self.chunk += 1
+
+    def _add_correction_audio(self, step):
+        """訂正音声を溜める。相づちの再生中は、自分の声の回り込みを避けるため捨てる。
+
+        相づちの再生中に溜めて後から追記すると、スピーカーから回った相づち自身を
+        訂正音声としてモデルに聞かせてしまう（実測で確認）。捨てるのは相づちが
+        鳴っている数百 ms だけで、ユーザーが話し始めた chunk からは追記する。
+        """
+        if self.ack_playing:
+            self.ack_dropped += len(step)
+            return
+        self.correction_buf += step
+        self.correction_pending += step
+        if not self.correction_frozen:
+            self._pipe_correction()
+
+    def _pipe_correction(self, force=False):
+        """480ms tick 単位で、訂正音声を Gemma のキャッシュへ追記する（訂正発話と重ねる）。"""
+        if self.correction_frozen and not force:
+            return
+        tick_bytes = self.tick_samples * 2
+        while len(self.correction_pending) >= tick_bytes:
+            tick, self.correction_pending = (self.correction_pending[:tick_bytes],
+                                             self.correction_pending[tick_bytes:])
+            if not self.session.block_active:
+                break
+            self.session.append_audio(tick)
+
+    def _stop_ack(self):
+        """相づち自体を割り込んで止める（本体の答え直しは裏で続ける）。"""
+        if not self.ack_playing:
+            return
+        self.ack_playing = False
+        self.send({'type': 'interrupt', 'reason': 'ack_interrupt'})
+
+    def _feed_gemma(self):
+        tick_bytes = self.tick_samples * 2
+        while len(self.tick_buf) >= tick_bytes:
+            tick, self.tick_buf = self.tick_buf[:tick_bytes], self.tick_buf[tick_bytes:]
+            if self.mode == 'user' and self.session.block_active:
+                self.session.append_audio(tick)
+            else:
+                continue
+
+    # ---- ターン ----
+
+    def _start_user_turn(self):
+        self.chat_turn += 1
+        self.chat_corrected = False
+        self.session.start_user_turn()
+        # ATD が発話の始まりに気づく前の数百 ms も、マイクの tail から拾って先頭に入れる。
+        self.tick_buf = self.mic_tail
+        self.interjection_buf = b''
+        self.collecting = False
+        self.correction_buf = b''
+        self.correction_pending = b''
+        self.correction_frozen = False
+        self.provisional = False
+        self.draft_active = False
+        self.ack_playing = False
+        self.ack_started = False
+        self.ack_text = ''
+        self.next_token_at = None
+        self.mode = 'user'
+        self.generation_done = False
+
+    def _finalize_user(self):
+        self.chat_reply += 1
+        self.session.finalize_user()
+        self.mode = 'model'
+        self.tick_buf = b''
+        self.interjection_buf = b''
+        self.collecting = False
+        self.correction_buf = b''
+        self.correction_pending = b''
+        self.correction_frozen = False
+        log.info('turn committed (grace %d chunks)', self.policy.grace_chunks)
+        # 最初の文節は待ち時間になるので、区切りが出るまで少し多めに生成する。
+        self._generate(10)
+        self.next_token_at = time.monotonic() + self.token_interval
+
+    def _barge_in(self):
+        log.info('barge-in: draft %.0f positions, rollback limit %d',
+                 self.session.positions_since_snapshot(), self.rollback_limit)
+        ack = self._next_ack()
+        message = {'type': 'interrupt', 'reason': 'barge_in',
+                   't_ms': round(time.monotonic() * 1000)}
+        if ack is not None:
+            message['ack'] = {'text': ack[0], 'wav': base64.b64encode(ack[1]).decode('ascii')}
+            self.ack_text = ack[0]
+        self.send(message)
+        self.synth.cancel()
+        self.spec_wavs.clear()
+        rollback = self.session.positions_since_snapshot() <= self.rollback_limit
+        rolled = self.session.rollback() if rollback else False
+        self.session.abort_reply()
+        self.mode = 'model'
+        self.generation_done = False
+        self.tick_buf = b''
+        # 訂正発話が終わるまで溜め、終わってから音声ブロックとして追記して答え直す。
+        # すぐ再生成すると「5個」の手前までしか聞こえていないことがある（実測）。
+        self.collecting = True
+        # taken より前の直近 2 秒（訂正の先頭）も合わせて使う。
+        self.correction_buf = self.interjection_buf
+        self.interjection_buf = b''
+        self.correction_pending = self.correction_buf
+        self.correction_frozen = False
+        self.provisional = False
+        self.draft_active = False
+        self.correction_end = None
+        self.correction_rolled = rolled
+        self.correction_started = time.monotonic()
+        self.partial_deadline = (self.correction_started + self.partial_draft_after_s
+                                 if self.partial_draft_after_s > 0 else None)
+        self.ack_playing = ack is not None
+        self.ack_started = False
+        self.ack_since = time.monotonic()
+        # 割り込まれた元の発話も、遅れて文字起こしを出して履歴に残す（訂正の前の行）。
+        # 訂正の音声ブロックを開くとこの音声は消えるので、開く前に渡す。
+        turn, reply = self.chat_turn, self.chat_reply
+        interrupted = self.session.user_audio()
+        if interrupted:
+            self.session.transcribe(
+                interrupted, lambda text: self.chat_user(text, 'turn', turn, reply))
+        # 訂正の音声ブロックを先に開き、取っておいた先頭 2 秒をすぐ追記する。
+        self.session.begin_correction()
+        self._pipe_correction(force=True)
+        if ack is not None:
+            log.info('ack sent immediately (%r, %.1fs)', ack[0],
+                     (len(ack[1]) - 44) / 2 / 48000)
+        self.next_token_at = None
+
+    def _next_ack(self):
+        if not self.ack_enabled:
+            return None
+        ack_wavs = getattr(self.synth, 'ack_wavs', None) or []
+        if not ack_wavs:
+            return None
+        item = ack_wavs[self.ack_index % len(ack_wavs)]
+        self.ack_index += 1
+        return item
+
+    def _collect_correction(self, event, step):
+        if self.ack_playing and event in (TAKEN, RESUMED, END, EAGER):
+            # 相づちの再生中でも、ユーザーが話し始めたら相づちだけ止める。
+            self._stop_ack()
+        if event == BACKCHANNEL and self.ack_playing:
+            # 再生中の相づち音声と自分の「うんうん」は、訂正の音声ブロックに入れない。
+            return
+        self._add_correction_audio(step)
+        if (not self.provisional and self.session.block_active
+                and self.partial_deadline is not None
+                and time.monotonic() >= self.partial_deadline):
+            # eager が来なくても、訂正の途中でドラフトを作り始める（後半と生成を重ねる）。
+            self._start_provisional()
+        if event == END:
+            self.correction_end = self.chunk
+        elif event == EAGER:
+            # eager end 自体は end ではない。確定（END）を待つ間だけドラフトを走らせる。
+            self.eager_chunk = self.chunk
+            if not self.provisional:
+                self._start_provisional()
+        elif event in (TAKEN, RESUMED):
+            self.correction_end = None
+            self.eager_chunk = None
+            if self.provisional:
+                # eager が外れた。生成したドラフトだけ捨て、追記済みの音声は残す。
+                self._cancel_provisional()
+        too_long = len(self.correction_buf) >= int(12 * SR) * 2
+        grace = (self.provisional_grace_chunks if self.provisional
+                 else self.policy.grace_chunks)
+        grace_done = (self.correction_end is not None
+                      and self.chunk - self.correction_end >= grace)
+        # END が来ないまま eager だけだった場合の保険（eager の確認窓 3 chunk + 1）。
+        eager_timeout = (self.provisional and self.correction_end is None
+                         and self.eager_chunk is not None
+                         and self.chunk - self.eager_chunk >= 4)
+        if too_long or grace_done or eager_timeout:
+            self._finish_correction()
+
+    def _start_provisional(self):
+        """訂正発話の残りを待ちながら、返答ドラフトを裏で作り始める。"""
+        if not self.session.block_active:
+            return
+        self.correction_frozen = True
+        self.partial_deadline = None
+        self.session.provisional_finalize()
+        self.draft_base = self.session.draft_base
+        self.provisional = True
+        self.draft_active = True
+        self.next_token_at = time.monotonic()
+        log.info('provisional draft started at eager (base %d, pending %.2fs)',
+                 self.draft_base, len(self.correction_pending) / 2 / SR)
+
+    def _cancel_provisional(self):
+        if not self.provisional:
+            return
+        self.session.drop_draft()
+        self.provisional = False
+        self.draft_active = False
+        self.correction_frozen = False
+        self.partial_deadline = None
+        self.eager_chunk = None
+        self.next_token_at = None
+        # frozen 中に溜まった音声を、巻き戻したキャッシュへ改めて追記する。
+        self._pipe_correction()
+        log.info('provisional draft cancelled (resumed); audio kept')
+
+    def _finish_correction(self):
+        correction = self.correction_buf
+        pending = self.correction_pending
+        self.correction_pending = b''
+        self.collecting = False
+        self.draft_active = False
+        self.correction_end = None
+        self.eager_chunk = None
+        self.correction_frozen = False
+        self.partial_deadline = None
+        self.ack_playing = False
+        kept = []
+        draft_finished = bool(getattr(self.session, 'finished', False))
+        if self.provisional:
+            if pending:
+                # eager のあとに続いた音声がある。生成したドラフトだけ捨てて音声を残す。
+                self.session.drop_draft(keep_spec=True)
+                self._append_correction_ticks(pending)
+                self.session.finalize_correction()
+                kept = self.session.keep_speculative(self.keep_clause_min_logprob,
+                                                     self.keep_clauses)
+                draft_finished = False
+            else:
+                # eager が正しかった。ドラフトをそのまま確定し、影響の無い文節を残す。
+                self.session.set_speculative(False)
+                kept = self.session.take_speculative()
+            self.provisional = False
+        else:
+            if pending:
+                self._append_correction_ticks(pending)
+            self.session.finalize_correction()
+        self.mode = 'model'
+        self.generation_done = False
+        self.tick_buf = b''
+        self.interjection_buf = b''
+        # 訂正発話は新しい返答の前の「あなた（訂正）」として出す。文字起こしは ASR の
+        # 戻りを待つので、番号は今の値を渡して遅れて届いても正しい位置へ入るようにする。
+        self.chat_reply += 1
+        self.chat_corrected = True
+        if correction:
+            turn, reply = self.chat_turn, self.chat_reply
+            self.session.transcribe(
+                correction, lambda text: self.chat_user(text, 'correction', turn, reply))
+        for clause in kept:
+            self._emit_kept(clause)
+        self.spec_wavs.clear()
+        self.kept_clauses += len(kept)
+        log.info('correction collected %.2fs; answer again (kept %d clauses)',
+                 len(correction) / 2 / SR, len(kept))
+        if draft_finished:
+            # eager 後のドラフトだけで最後まで話し終えていた。文節を送ってターンを閉じる。
+            self._settle_generation()
+            if kept:
+                # 文節は送ったが、TV の playing=true が届く前。再生中の割り込みを受け付ける。
+                self.generation_done = True
+                self.mode = 'model'
+            self.correction_buf = b''
+            return
+        # 残した文節があるときは、その続きを少しだけ先読みする。
+        # 無いときは、前置きを飛ばして変更点に届くまで多めに進める（訂正経路の初回音声）。
+        self._generate(10 if kept else 20)
+        self.next_token_at = time.monotonic() + self.token_interval
+        self.correction_buf = b''
+
+    def _append_correction_ticks(self, pcm):
+        tick_bytes = self.tick_samples * 2
+        for offset in range(0, len(pcm) - tick_bytes + 1, tick_bytes):
+            self.session.append_audio(pcm[offset:offset + tick_bytes])
+
+    def _emit_kept(self, clause):
+        """影響が無いと判定した文節を、合成済みの WAV ごと再利用する。"""
+        self.chat_reply_clause(clause['spoken'])
+        wav = self.spec_wavs.pop(clause['text'], None)
+        if wav is not None:
+            self.direct_seq += 1
+            self.send({'type': 'clause', 'seq': self.direct_seq, 'text': clause['text'],
+                       'spoken': clause['spoken'], 'kept': True,
+                       'wav': base64.b64encode(wav).decode('ascii')})
+        else:
+            self.synth.commit(clause['spoken'], clause['text'])
+
+    def _generate(self, budget):
+        for _ in range(max(0, budget)):
+            if not self.session.generate_one():
+                break
+        if getattr(self.session, 'finished', False):
+            if self.provisional:
+                # 確定前のドラフトが先に終わった。ここでは履歴を確定せず、end を待つ。
+                self.draft_active = False
+                self.next_token_at = None
+            else:
+                self._settle_generation()
+
+    def pump(self):
+        """マイクの到着と切り離して、返答の生成を実時間で進める（EngineServer が定期実行）。"""
+        if self.mode != 'model' or self.generation_done or not self.session.generating:
+            self.next_token_at = None
+            return 0
+        if self.collecting and not self.draft_active:
+            self.next_token_at = None
+            return 0
+        now = time.monotonic()
+        interval = self.draft_interval if self.draft_active else self.token_interval
+        if self.next_token_at is None:
+            self.next_token_at = now + interval
+            return 0
+        count = 0
+        while now >= self.next_token_at and count < 2:
+            self._generate(1)
+            count += 1
+            if self.next_token_at is None or not self.session.generating:
+                break
+            self.next_token_at += interval
+        if self.next_token_at is not None and self.next_token_at < now - 0.5:
+            # 長く止まっていた分をまとめて吐き出さない（音声より先に走りすぎない）。
+            self.next_token_at = now
+        return count
+
+    # ---- 操作画面のチャット欄 ----
+
+    def _chat(self, role, text, kind, turn, reply):
+        text = (text or '').strip()
+        if not text:
+            return False
+        self.send(chat_message(role, text, turn=turn, reply=reply, kind=kind))
+        return True
+
+    def chat_user(self, text, kind='turn', turn=None, reply=None):
+        """ユーザーの発話（文字起こし）。確定したターン・返答の番号を付けて送る。"""
+        return self._chat('user', text, kind,
+                          self.chat_turn if turn is None else turn,
+                          self.chat_reply if reply is None else reply)
+
+    def chat_reply_clause(self, spoken):
+        """返答の文節（身ぶりタグを除いた読み上げ文）。文節ごとに 1 行として送る。"""
+        return self._chat('assistant', spoken, 'reply', self.chat_turn, self.chat_reply)
+
+    def _settle_generation(self):
+        turn, reply = self.chat_turn, self.chat_reply
+        # 訂正発話は先に「あなた（訂正）」として出している。同じ音声を二重に出さない。
+        on_user_text = (None if self.chat_corrected
+                        else lambda text: self.chat_user(text, 'turn', turn, reply))
+        self.chat_corrected = False
+        self.session.finish_model_turn(on_user_text=on_user_text)
+        self.generation_done = True
+        self.tick_buf = b''
+        self.interjection_buf = b''
+        self.collecting = False
+        self.correction_buf = b''
+        self.correction_pending = b''
+        self.provisional = False
+        self.draft_active = False
+        self.ack_playing = False
+        self.ack_started = False
+        self.next_token_at = None
+        if not self.playing:
+            self.generation_done = False
+            self.mode = 'idle'
+
+    def stats(self):
+        return {'mode': self.mode, 'playing': self.playing, 'chunk': self.chunk,
+                'grace_cancelled': self.policy.grace_cancelled, 'barge_ins': self.policy.barge_ins,
+                'backchannels': self.policy.backchannels, 'echo_dropped_bytes': self.echo_dropped,
+                'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
+                'provisional': self.provisional,
+                'kept_clauses': self.kept_clauses,
+                **getattr(self.session, 'stats', lambda: {})()}
+
+
+class GemmaSession:
+    """Gemma 4 E4B の KV キャッシュと文節 commit（torch を使う部分）。"""
+
+    def __init__(self, model_dir, max_tokens=48, on_clause=None, history_turns=4,
+                 transcriber=None, summary_max_chars=400, on_spec_clause=None,
+                 mtp_enabled=True, mtp_assistant_dir=None, mtp_k=2):
+        import numpy as np
+        import torch
+        from transformers import (AutoProcessor, BitsAndBytesConfig, DynamicCache,
+                                  Gemma4ForConditionalGeneration)
+
+        self.np = np
+        self.torch = torch
+        self.proc = AutoProcessor.from_pretrained(model_dir, local_files_only=True)
+        self.tok = self.proc.tokenizer
+        self.model = Gemma4ForConditionalGeneration.from_pretrained(
+            model_dir, dtype=torch.bfloat16, device_map={'': 'cuda'}, use_kernels=False,
+            local_files_only=True,
+            quantization_config=BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                llm_int8_skip_modules=['model.audio_tower', 'model.embed_audio', 'lm_head'],
+            )).eval()
+        self.dev = 'cuda'
+        self.max_tokens = max_tokens
+        self.on_clause = on_clause
+        self.on_spec_clause = on_spec_clause
+        self.transcriber = transcriber
+        self.history_turns = history_turns
+        self.summary_max_chars = summary_max_chars
+        self.mtp_enabled = bool(mtp_enabled)
+        self.mtp_active = self.mtp_enabled
+        self.mtp_k = max(1, int(mtp_k))
+        self.assistant = None
+        self.mtp_rounds = 0
+        self.mtp_proposed = 0
+        self.mtp_accepted = 0
+        self.mtp_generated = 0
+        self.mtp_draft_s = 0.0
+        self.mtp_verify_s = 0.0
+        self.mtp_fallbacks = 0
+        self.mtp_fallback_reason = None
+        # 1 応答ごとの受入ウィンドウ（フォールバック判定用）。累計 stats とは別に持つ。
+        self.mtp_window_rounds = 0
+        self.mtp_window_proposed = 0
+        self.mtp_window_accepted = 0
+        self._mtp_prev = False
+        if self.mtp_active:
+            try:
+                from transformers import Gemma4AssistantForCausalLM
+                assistant_dir = mtp_assistant_dir or str(model_dir) + '-assistant'
+                self.assistant = Gemma4AssistantForCausalLM.from_pretrained(
+                    assistant_dir, dtype=torch.bfloat16, device_map={'': 'cuda'},
+                    local_files_only=True).eval()
+            except Exception as exc:  # noqa: BLE001  assistant が無くても通常生成を継続する
+                self._disable_mtp('assistant load: %s' % exc)
+        self.boa = self.tok.convert_tokens_to_ids(self.tok.boa_token)
+        self.eoa = self.tok.convert_tokens_to_ids(self.tok.eoa_token)
+        self.audio_token = self.tok.convert_tokens_to_ids(self.tok.audio_token)
+        self.turn_end = self.tok.convert_tokens_to_ids('<turn|>')
+        self.eos = self.tok.eos_token_id
+        self.system_prompt = ''
+        self.gestures = []
+        self.turns = []          # [{'user': 文字起こし, 'assistant': 返答}]（音声は残さない）
+        self.summary = ''        # history_turns より古いターンの抽出要約
+        self.lock = threading.Lock()
+        self.user_suffix = ''
+        self.mode = 'idle'
+        self.block_active = False
+        self.generating = False
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = False
+        self.spec_clauses = []
+        self.correction_mode = False
+        self.draft_base = 0
+        self.tick_ms = []
+        self.snapshot = {'positions': 0}
+        self.cache = None
+        self.reset()
+
+    # ---- プロンプト ----
+
+    def set_prompt(self, system_prompt='', gestures=()):
+        self.system_prompt = system_prompt or ''
+        self.gestures = list(gestures or ())
+        with self.lock:
+            self.turns = []
+            self.summary = ''
+        self.reset()
+
+    def _messages(self, current_user=None):
+        messages = []
+        system = self.system_prompt
+        if self.summary:
+            system = (system + '\n\nこれまでの会話の要約: ' + self.summary).strip()
+        if system:
+            messages.append({'role': 'system', 'content': system})
+        with self.lock:
+            turns = list(self.turns)
+        for turn in turns:
+            if turn.get('user'):
+                messages.append({'role': 'user', 'content': turn['user']})
+            if turn.get('assistant'):
+                messages.append({'role': 'assistant', 'content': turn['assistant']})
+        messages.append({'role': 'user', 'content': (
+            [{'type': 'audio'}] if current_user is None else current_user)})
+        return messages
+
+    def reset(self):
+        from transformers import DynamicCache
+        self.mode = 'idle'
+        self.block_active = False
+        self.generating = False
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = False
+        self.spec_clauses = []
+        self.correction_mode = False
+        self.draft_base = 0
+        self._positions = 0
+        self._audio_pcm = b''
+        self._pcm_history = b''
+        self._text_user = ''
+        self.tick_ms = []
+        self.snapshot = {'positions': 0}
+        self._mtp_pending = []
+        self._mtp_hidden = None
+        self._mtp_shared_kv = None
+        self._mtp_last_token = None
+        self._mtp_checkpoint = None
+        self._mtp_prev = False
+        self.mtp_window_rounds = 0
+        self.mtp_window_proposed = 0
+        self.mtp_window_accepted = 0
+        self.cache = DynamicCache(config=self.model.config.get_text_config())
+        self.cache.activate_past_recording()
+
+    def start_user_turn(self):
+        """履歴（テキスト）＋今回の音声の前置きを作り直す。ターンごとに 1 回だけ払う。"""
+        self.reset()
+        with self.lock:
+            turns = len(self.turns)
+            summary = len(self.summary)
+        log.info('new turn from %d text turns + %d chars of summary (audio cache dropped)',
+                 turns, summary)
+        template = self.tok.apply_chat_template(self._messages(), add_generation_prompt=True, tokenize=False)
+        prefix, suffix = template.split(self.tok.audio_token)
+        self.user_suffix = suffix
+        self._append_ids(self.tok.encode(prefix, add_special_tokens=False) + [self.boa])
+        self.mode = 'user'
+        self.block_active = True
+
+    def start_text_turn(self, text):
+        """音声ブロックを挟まず、テキストの user ターンから返答生成を始める。"""
+        text = str(text or '').strip()
+        if not text:
+            raise ValueError('text turn must not be empty')
+        self.reset()
+        self._text_user = text
+        template = self.tok.apply_chat_template(
+            self._messages(text), add_generation_prompt=True, tokenize=False)
+        self._append_ids(self.tok.encode(template, add_special_tokens=False), capture_mtp=True)
+        self._begin_model_reply()
+
+    def _begin_model_reply(self):
+        self.block_active = False
+        self.mode = 'model'
+        self.generating = True
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = False
+        self.spec_clauses = []
+        self.correction_mode = False
+        self._prime_mtp_first_token()
+        self.snapshot = {'positions': self._positions}
+
+    # ---- キャッシュ操作 ----
+
+    def _append_ids(self, ids, logits_to_keep=1, capture_mtp=False):
+        if not ids:
+            return None
+        torch = self.torch
+        tensor = torch.tensor([ids], dtype=torch.long, device=self.dev)
+        capture = bool(capture_mtp and self.mtp_active)
+        kwargs = {}
+        if capture:
+            kwargs = {'output_hidden_states': True, 'return_shared_kv_states': True}
+        with torch.no_grad():
+            out = self.model(input_ids=tensor, cache=self.cache, use_cache=True,
+                             logits_to_keep=logits_to_keep, **kwargs)
+        self.last_logits = out.logits[:, -1:]
+        if capture:
+            self._mtp_hidden = out.hidden_states[-1][:, -1:]
+            self._mtp_shared_kv = out.shared_kv_states
+            self._mtp_last_token = int(ids[-1])
+            # cache には最後の token が入っている。次の round は同じ token の
+            # hidden + embedding から下書きする（最初の 1 round と同じ向き）。
+            self._mtp_prev = False
+        self._positions += tensor.shape[1]
+        self._trim_sliding()
+        return out.logits
+
+    @staticmethod
+    def _trim_shared_kv(shared, length):
+        return {key: (value[0][:, :, :length, :], value[1][:, :, :length, :])
+                for key, value in shared.items()}
+
+    def _crop_cache(self, n):
+        """末尾 n token を、sliding 層の過去記録を保ったまま捨てる。"""
+        if n <= 0:
+            return
+        for layer in self.cache.layers:
+            if not hasattr(layer, 'get_seq_length'):
+                continue  # shared KV を使う DummyLayer は cache を持たない
+            current = layer.get_seq_length()
+            window = getattr(layer, 'sliding_window', None)
+            keys = getattr(layer, 'keys', None)
+            values = getattr(layer, 'values', None)
+            if window is not None and keys is not None and keys.shape[-2] >= n:
+                # DynamicSlidingWindowLayer.crop は過去記録を window-1 まで縮める。
+                # MTP の検証でこれを繰り返すと rollback に必要な記録まで失うため、
+                # 保持している最近傍の KV から末尾 n 個だけを除き、位置も戻す。
+                layer.keys = keys[..., :-n, :]
+                layer.values = values[..., :-n, :]
+                target = current - n
+                if target < window and layer.keys.shape[-2] > target:
+                    # 窓未満へ戻るときは attention mask と同じ長さにする。
+                    layer.keys = layer.keys[..., :target, :]
+                    layer.values = layer.values[..., :target, :]
+                layer.cumulative_length = target
+                continue
+            layer.crop(-n)
+
+    def _disable_mtp(self, reason):
+        if self.mtp_active:
+            self.mtp_fallbacks += 1
+        self.mtp_active = False
+        self.mtp_fallback_reason = str(reason)
+        self._mtp_hidden = None
+        self._mtp_shared_kv = None
+        # prev 状態のときは、cache に入っていない最後の token（bonus）を通常生成の
+        # 直前に流し込む必要がある。ここでは消さず、generate_one の _flush_mtp_tail に任せる。
+        if not getattr(self, '_mtp_prev', False):
+            self._mtp_last_token = None
+        log.warning('MTP disabled; continuing with normal generation (%s)', reason)
+
+    def _flush_mtp_tail(self):
+        """prev 状態で cache に入っていない最後の token を、通常生成の前に 1 回だけ追記する。"""
+        if not getattr(self, '_mtp_prev', False):
+            return
+        token = self._mtp_last_token
+        self._mtp_prev = False
+        self._mtp_last_token = None
+        if token is None:
+            return
+        try:
+            self._append_ids([int(token)], capture_mtp=bool(self.mtp_active))
+        except (RuntimeError, ValueError) as exc:
+            log.warning('MTP tail flush failed: %s', exc)
+            self._disable_mtp('tail flush: %s' % exc)
+
+    def _prime_mtp_first_token(self):
+        """prefill の logits から最初の返答 token を確定し、bonus 待ちの prev 状態にする。
+
+        transformers の MTP は、直前 round の bonus token を cache に入れずに次の検証へ
+        まとめて流す。最初の返答 token も同じ扱いにすると、最初の 1 round を同じ token の
+        hidden/embedding で無駄に消費せず、受入率も上がる（S7 実測）。
+        """
+        if not (self.mtp_active and self.assistant is not None and self.last_logits is not None):
+            return
+        token = int(self.last_logits[0, -1].argmax())
+        self._mtp_pending = [token]
+        self._mtp_prev = True
+        self._mtp_last_token = token
+        self.mtp_window_rounds = 0
+        self.mtp_window_proposed = 0
+        self.mtp_window_accepted = 0
+        # hidden/shared は prefill 最後の token（= 最初の返答 token の 1 つ前）のもの。
+        # _append_ids(capture_mtp=True) が設定済み。prev の意味に合わせてそのまま使う。
+
+    def _restore_mtp_checkpoint(self):
+        checkpoint = self._mtp_checkpoint
+        self._mtp_checkpoint = None
+        if checkpoint is None:
+            return
+        # 失敗したラウンドで追加した token は検証済みとは限らないため、通常生成へ
+        # 戻す前に必ず捨てる。cache も checkpoint の位置へ巻き戻す。
+        self._mtp_pending = []
+        positions, logits, hidden, shared, last_token, prev = checkpoint
+        n = self._positions - positions
+        if n > 0:
+            try:
+                self._crop_cache(n)
+            except (RuntimeError, ValueError) as exc:
+                log.warning('MTP rollback failed: %s', exc)
+        self._positions = positions
+        self.last_logits = logits
+        self._mtp_hidden = hidden
+        self._mtp_shared_kv = shared
+        self._mtp_last_token = last_token
+        self._mtp_prev = prev
+
+    def _record_mtp_round(self, proposed, accepted, produced, draft_s, verify_s):
+        self.mtp_rounds += 1
+        self.mtp_proposed += proposed
+        self.mtp_accepted += accepted
+        self.mtp_generated += produced
+        self.mtp_draft_s += draft_s
+        self.mtp_verify_s += verify_s
+        self.mtp_window_rounds += 1
+        self.mtp_window_proposed += proposed
+        self.mtp_window_accepted += accepted
+        # S5 の実測では最初の 3 ラウンドは受入 0 でも、後半に 27.5% まで回復した。
+        # 序盤だけで切らず、1 応答内で 8 ラウンド（k=2 で 16 提案 token）進めても
+        # 利得が無い場合だけ、そのセッションを通常生成に固定する。S7 の最良構成
+        # （k=2, 最初の token を prime）は受入率 74% なので、通常は達しない。
+        rate = self.mtp_window_accepted / max(1, self.mtp_window_proposed)
+        if self.mtp_window_rounds >= 8 and rate < 0.10:
+            self._disable_mtp('low acceptance: %d/%d'
+                              % (self.mtp_window_accepted, self.mtp_window_proposed))
+
+    def _fill_mtp_buffer(self):
+        """assistant の下書きを target で検証し、確定した token だけ内部バッファへ入れる。"""
+        if self._mtp_hidden is None or self._mtp_shared_kv is None or self.assistant is None:
+            self._disable_mtp('target state unavailable')
+            return
+        self._mtp_checkpoint = (self._positions, self.last_logits, self._mtp_hidden,
+                                self._mtp_shared_kv, self._mtp_last_token,
+                                getattr(self, '_mtp_prev', False))
+        try:
+            self._mtp_round()
+        except Exception as exc:  # noqa: BLE001  投機生成の失敗で返答自体を止めない
+            self._restore_mtp_checkpoint()
+            self._disable_mtp('runtime: %s' % exc)
+        else:
+            self._mtp_checkpoint = None
+
+    def _mtp_round(self):
+        torch = self.torch
+        k = self.mtp_k
+        prev = bool(getattr(self, '_mtp_prev', False))
+        length = self.cache.get_seq_length()
+        # prev のときは最後の token（bonus）が cache に入っていないので、その位置は length。
+        position = torch.tensor([[length if prev else length - 1]], dtype=torch.long, device=self.dev)
+        hidden = self._mtp_hidden
+        token = self._mtp_last_token
+        draft = []
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(k):
+            emb = self.model.get_input_embeddings()(
+                torch.tensor([[token]], dtype=torch.long, device=self.dev))
+            with torch.no_grad():
+                out = self.assistant(
+                    inputs_embeds=torch.cat([emb, hidden], dim=-1),
+                    position_ids=position,
+                    shared_kv_states=self._trim_shared_kv(self._mtp_shared_kv, length),
+                    use_cache=False)
+            token = int(out.logits[:, -1].argmax())
+            hidden = out.last_hidden_state[:, -1:]
+            draft.append(token)
+        torch.cuda.synchronize()
+        draft_s = time.perf_counter() - t0
+
+        # prev のときは、cache に入っていない bonus を先頭に足して 1 forward で検証する。
+        feed = ([self._mtp_last_token] + draft) if prev else draft
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            out = self.model(input_ids=torch.tensor([feed], dtype=torch.long, device=self.dev),
+                             cache=self.cache, use_cache=True, logits_to_keep=len(feed),
+                             output_hidden_states=True, return_shared_kv_states=True)
+        self._positions += len(feed)
+        verified_logits = out.logits
+        verified_hidden = out.hidden_states[-1]
+        verified_kv = out.shared_kv_states
+
+        if prev:
+            # feed[0] は前 round の bonus。draft[i] は verify logits[i] と比較する。
+            match = 0
+            for i in range(k):
+                if int(verified_logits[0, i].argmax()) == draft[i]:
+                    match += 1
+                else:
+                    break
+            drop = k - match
+            if drop:
+                self._crop_cache(drop)
+                self._positions -= drop
+            # cache の末尾は feed[match]（match=0 なら bonus 自身、match>0 なら受理した draft）。
+            self._mtp_hidden = verified_hidden[:, match:match + 1]
+        else:
+            match = 0
+            if int(self.last_logits[0, -1].argmax()) == draft[0]:
+                match = 1
+                for i in range(1, k):
+                    if int(verified_logits[0, i - 1].argmax()) == draft[i]:
+                        match += 1
+                    else:
+                        break
+            drop = k - match
+            if drop:
+                self._crop_cache(drop)
+                self._positions -= drop
+            self._mtp_hidden = (verified_hidden[:, match - 1:match] if match else hidden)
+
+        self._mtp_shared_kv = self._trim_shared_kv(
+            verified_kv, self.cache.get_seq_length())
+        # 不一致位置の target greedy token（または全一致なら最後の次）が次の bonus。
+        if prev:
+            next_token = int(verified_logits[0, match].argmax())
+            self.last_logits = verified_logits[:, match:match + 1]
+        elif match:
+            next_token = int(verified_logits[0, match - 1].argmax())
+            self.last_logits = verified_logits[:, match - 1:match]
+        else:
+            next_token = int(self.last_logits[0, -1].argmax())
+        self._mtp_last_token = next_token
+        self._mtp_prev = True
+        self._mtp_pending.extend(draft[:match])
+        self._mtp_pending.append(next_token)
+        self._trim_sliding()
+        torch.cuda.synchronize()
+        verify_s = time.perf_counter() - t0
+        self._record_mtp_round(k, match, len(self._mtp_pending), draft_s, verify_s)
+
+    def _trim_sliding(self, k_max=320):
+        for layer in self.cache.layers:
+            if getattr(layer, 'is_sliding', False) and getattr(layer, 'record_past', False):
+                keep = layer.sliding_window - 1 + k_max
+                if layer.keys is not None and layer.keys.shape[-2] > keep:
+                    layer.keys = layer.keys[..., -keep:, :]
+                    layer.values = layer.values[..., -keep:, :]
+
+    def _lm_with_soft(self, ids_1xL, soft_tokens):
+        m = self.model.model
+        tcfg = self.model.config.get_text_config()
+        audio_mask = ids_1xL == self.model.config.audio_token_id
+        llm_ids = ids_1xL.clone()
+        llm_ids[audio_mask] = tcfg.pad_token_id
+        inputs_embeds = m.get_input_embeddings()(llm_ids)
+        per_layer_inputs = m.language_model.get_per_layer_inputs(llm_ids, None)
+        per_layer_inputs = m.language_model.project_per_layer_inputs(inputs_embeds, per_layer_inputs)
+        emb = inputs_embeds.masked_scatter(audio_mask.unsqueeze(-1), soft_tokens.to(inputs_embeds.dtype))
+        out = m.language_model(inputs_embeds=emb, per_layer_inputs=per_layer_inputs, cache=self.cache,
+                               use_cache=True, logits_to_keep=1)
+        return out.last_hidden_state
+
+    def _n_soft(self, mask_row):
+        m = mask_row.tolist() if self.torch.is_tensor(mask_row) else list(mask_row)
+        for _ in range(2):
+            m = m[::2][:(len(m) + 2 - 3) // 2 + 1]
+        return sum(m)
+
+    def append_audio(self, tick):
+        """480ms（12 soft token）を 1 回の forward で追記する。5.76s 窓は毎回作り直す。"""
+        np, torch = self.np, self.torch
+        samples = np.frombuffer(tick, dtype=np.int16).astype(np.float32) / 32768.0
+        self._audio_pcm += tick
+        self._pcm_history = (self._pcm_history + tick)[-GEMMA_WINDOW * 2:]
+        window = np.frombuffer(self._pcm_history, dtype=np.int16).astype(np.float32) / 32768.0
+        fe = self.proc.feature_extractor([window], sampling_rate=SR, return_tensors='pt')
+        fe_tail = self.proc.feature_extractor([samples], sampling_rate=SR, return_tensors='pt')
+        n = self._n_soft(fe_tail['input_features_mask'][0])
+        if n <= 0:
+            return
+        ids = torch.tensor([[self.audio_token] * n], dtype=torch.long, device=self.dev)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            out = self.model.model.get_audio_features(
+                fe['input_features'].to(self.dev), fe['input_features_mask'].to(self.dev),
+                return_dict=True)
+            soft = out.pooler_output[out.attention_mask][-n:]
+            hidden = self._lm_with_soft(ids, soft)
+            if self.generating:
+                self.last_logits = self.model.lm_head(hidden[:, -1:])
+        torch.cuda.synchronize()
+        self._positions += n
+        self.tick_ms.append(round((time.perf_counter() - t0) * 1000, 2))
+        self.tick_ms = self.tick_ms[-100:]
+        self._trim_sliding()
+
+    # ---- ターンの区切り ----
+
+    def finalize_user(self):
+        self._append_ids([self.eoa] + self.tok.encode(self.user_suffix, add_special_tokens=False),
+                         capture_mtp=True)
+        self._begin_model_reply()
+
+    # ---- 割り込み・投機生成 ----
+
+    def begin_correction(self):
+        """割り込み後、訂正音声を受け取るための新しい音声ブロックを開く。"""
+        self._mtp_pending = []
+        self._mtp_hidden = None
+        self._mtp_shared_kv = None
+        self._mtp_last_token = None
+        self._mtp_prev = False
+        self.generating = False
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = True
+        self.spec_clauses = []
+        self.correction_mode = True
+        if not self.block_active:
+            self._append_ids([self.boa])
+        self.block_active = True
+        self._pcm_history = b''
+        self._audio_pcm = b''
+
+    def provisional_finalize(self):
+        """eager end で、確定を待たずに返答ドラフトを始められる状態にする。"""
+        self.draft_base = self._positions
+        self._append_ids([self.eoa])
+        self.block_active = False
+        self._append_ids(self.tok.encode(CORRECTION_CUE, add_special_tokens=False),
+                         capture_mtp=True)
+        self.mode = 'model'
+        self.generating = True
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = True
+        self.spec_clauses = []
+        self.correction_mode = True
+        self._prime_mtp_first_token()
+        self.snapshot = {'positions': self._positions}
+
+    def drop_draft(self, keep_spec=False):
+        """eager 後に続きがあったとき、生成したドラフト（eoa＋cue＋token）だけ捨てる。"""
+        self._mtp_pending = []
+        self._mtp_hidden = None
+        self._mtp_shared_kv = None
+        self._mtp_last_token = None
+        self._mtp_prev = False
+        n = self._positions - self.draft_base
+        if n > 0:
+            try:
+                self._crop_cache(n)
+                self._positions = self.draft_base
+            except (RuntimeError, ValueError) as exc:
+                log.warning('drop_draft failed: %s', exc)
+                return False
+        self.block_active = True
+        self.generating = False
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = True
+        self.correction_mode = True
+        if not keep_spec:
+            self.spec_clauses = []
+        return True
+
+    def finalize_correction(self):
+        """訂正音声を追記し終えたら、答え直しの生成を開始する。"""
+        if not self.block_active:
+            self._append_ids([self.boa])
+            self.block_active = True
+        self._append_ids([self.eoa])
+        self.block_active = False
+        self._append_ids(self.tok.encode(CORRECTION_CUE, add_special_tokens=False),
+                         capture_mtp=True)
+        self.mode = 'model'
+        self.generating = True
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        self.clause_token_start = 0
+        self.speculative = False
+        self.correction_mode = True
+        self._prime_mtp_first_token()
+        self.snapshot = {'positions': self._positions}
+
+    def set_speculative(self, value):
+        self.speculative = bool(value)
+
+    def take_speculative(self):
+        clauses, self.spec_clauses = self.spec_clauses, []
+        return clauses
+
+    def keep_speculative(self, min_logprob=-0.9, limit=2):
+        """訂正の影響を受けない文節を、モデルへの探り（probe）で選んで残す。"""
+        kept = []
+        for clause in self.spec_clauses[:limit]:
+            if self.probe_keep(clause['ids'], clause['text'], min_logprob)[0]:
+                # つなぎ言葉はキャッシュには残すが、読み上げは後ろの実質的な文節から始める。
+                if is_substantive(clause['spoken']):
+                    kept.append(clause)
+            else:
+                break
+        self.spec_clauses = []
+        return kept
+
+    def probe_keep(self, ids, text, min_logprob=-0.9):
+        """候補文節の token 列を新しい文脈へ 1 回で流し、確率が高ければ残す。
+
+        受け入れたときは、その forward の最後の logits をそのまま次の生成に使う。
+        棄却したときは crop で元に戻す（音声キャッシュには触れない）。
+        """
+        if not ids or self.last_logits is None:
+            return False, None
+        torch = self.torch
+        # 候補文節は「cache に入っていない最後の token」の後ろに続く。probe の前に
+        # その token を cache へ流し、候補と同じ文脈で 1 forward にする。
+        if getattr(self, '_mtp_prev', False):
+            self._flush_mtp_tail()
+        saved_logits = self.last_logits
+        saved_pos = self._positions
+        saved_ids = list(self.response_ids)
+        saved_text = self.emitted
+        saved_start = self.clause_token_start
+        saved_mtp = (self._mtp_hidden, self._mtp_shared_kv, self._mtp_last_token,
+                     getattr(self, '_mtp_prev', False))
+        avg = None
+        try:
+            scores = [torch.log_softmax(saved_logits[0, -1].float(), dim=-1)[int(ids[0])].item()]
+            logits = self._append_ids(list(ids), logits_to_keep=len(ids), capture_mtp=True)
+            for i in range(len(ids) - 1):
+                scores.append(
+                    torch.log_softmax(logits[0, i].float(), dim=-1)[int(ids[i + 1])].item())
+            avg = sum(scores) / len(scores)
+            if avg >= min_logprob:
+                self.response_ids.extend(int(token) for token in ids)
+                self.emitted += text
+                self.clause_token_start = len(self.response_ids)
+                log.info('kept clause after probe %r (avg logp %.2f)', text[:40], avg)
+                return True, avg
+        except Exception as exc:  # noqa: BLE001  探りの失敗は「残さない」に倒す
+            log.warning('probe failed: %s', exc)
+        n = self._positions - saved_pos
+        if n > 0:
+            try:
+                self._crop_cache(n)
+                self._positions = saved_pos
+            except (RuntimeError, ValueError) as exc:
+                log.warning('probe rollback failed: %s', exc)
+        self.last_logits = saved_logits
+        self.response_ids = saved_ids
+        self.emitted = saved_text
+        self.clause_token_start = saved_start
+        (self._mtp_hidden, self._mtp_shared_kv, self._mtp_last_token,
+         self._mtp_prev) = saved_mtp
+        return False, avg
+    def positions_since_snapshot(self):
+        return self._positions - self.snapshot['positions']
+
+    def rollback(self):
+        """スナップショット（user ターン確定直後）まで cache を巻き戻す。"""
+        self._mtp_pending = []
+        self._mtp_hidden = None
+        self._mtp_shared_kv = None
+        self._mtp_last_token = None
+        self._mtp_prev = False
+        n = self.positions_since_snapshot()
+        if n <= 0:
+            return False
+        try:
+            self._crop_cache(n)
+        except (RuntimeError, ValueError) as exc:
+            log.warning('rollback failed: %s', exc)
+            return False
+        self._positions -= n
+        self.block_active = False
+        return True
+
+    def abort_reply(self):
+        """割り込みで打ち切った draft を捨て、訂正の収集が終わるまで生成を止める。"""
+        self._mtp_pending = []
+        self._mtp_hidden = None
+        self._mtp_shared_kv = None
+        self._mtp_last_token = None
+        self._mtp_prev = False
+        self.generating = False
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+
+    def restart_reply(self, after_barge, correction=None):
+        """割り込み後の再生成。訂正音声を音声ブロックとして追記してから作り直す。"""
+        if correction is None:
+            correction = self._audio_pcm
+        self.generating = True
+        self.finished = False
+        self.response_ids = []
+        self.clause_buf = ''
+        self.emitted = ''
+        if correction:
+            if not self.block_active:
+                self._append_ids([self.boa])
+                self.block_active = True
+            self._pcm_history = b''
+            self._audio_pcm = b''
+            step = GEMMA_TICK * 2
+            for i in range(0, len(correction) - step + 1, step):
+                self.append_audio(correction[i:i + step])
+            self._append_ids([self.eoa])
+            self.block_active = False
+        else:
+            if self.block_active:
+                self.block_active = False
+            self._append_ids([self.eoa])
+        log.info('answer again (rolled=%s, correction=%.2fs)', after_barge, len(correction) / 2 / SR)
+        # 訂正を踏まえて答え直すための短い cue（S1 で効いた cue を一般化したもの）。
+        self._append_ids(self.tok.encode('\n（今の言葉を踏まえて、答え直します）', add_special_tokens=False),
+                         capture_mtp=True)
+        self._prime_mtp_first_token()
+        self._audio_pcm = b''
+        self._pcm_history = b''
+
+    def generate_one(self):
+        """1 token 文節処理へ渡す。MTP の検証済み token は内部バッファから取り出す。"""
+        if not self.generating:
+            return False
+        if self.mtp_active and not self._mtp_pending:
+            self._fill_mtp_buffer()
+        from_mtp = bool(self._mtp_pending)
+        # prev 状態の最後の token（bonus）は cache に入っていない。検証済みバッファを
+        # 出し切ったあと、通常生成へ切り替わる直前に 1 回だけ追記する。
+        if not from_mtp and getattr(self, '_mtp_prev', False):
+            self._flush_mtp_tail()
+        token = (self._mtp_pending.pop(0) if from_mtp
+                 else int(self.last_logits[0, -1].argmax()))
+        if not self.response_ids:
+            log.info('first token %s (%r)', token, self.tok.decode([token]))
+        if token in (self.eos, self.turn_end) or len(self.response_ids) >= self.max_tokens:
+            if len(self.response_ids) >= self.max_tokens:
+                # 打ち切りで閉じていないタグを読み上げ・履歴へ残さない。
+                self.clause_buf = trim_partial_tag(self.clause_buf)
+                self.emitted = trim_partial_tag(self.emitted)
+            log.info('generation stop: token=%s len=%d text=%r', token, len(self.response_ids),
+                     self.tok.decode(self.response_ids, skip_special_tokens=True)[:160])
+            self._commit_rest()
+            self.generating = False
+            self.finished = True
+            return False
+        if not from_mtp:
+            self._append_ids([token])
+        self.response_ids.append(token)
+        text = self.tok.decode([token], skip_special_tokens=True)
+        self.emitted += text
+        self.clause_buf += text
+        clauses, rest = split_clauses(self.clause_buf)
+        for clause in clauses:
+            self._emit(clause, self.response_ids[self.clause_token_start:])
+        self.clause_buf = rest
+        return True
+
+    def _commit_rest(self):
+        if self.clause_buf.strip():
+            self._emit(self.clause_buf.strip(),
+                       self.response_ids[self.clause_token_start:])
+            self.clause_buf = ''
+
+    def _emit(self, clause, ids=None):
+        if not strip_tags(clause, self.gestures).strip():
+            return  # 身ぶりタグだけの文節は合成しない
+        log.info('clause: %s', clause[:80])
+        if getattr(self, 'speculative', False):
+            # まだ表に出さないドラフト。合成だけ先に済ませ、確定時に使う。
+            if ids is None:
+                ids = self.response_ids[self.clause_token_start:]
+            item = {'text': clause, 'spoken': strip_tags(clause, self.gestures),
+                    'ids': list(ids)}
+            self.spec_clauses.append(item)
+            self.clause_token_start = len(self.response_ids)
+            if self.on_spec_clause is not None:
+                self.on_spec_clause(item)
+            return
+        if getattr(self, 'correction_mode', False) and not is_substantive(
+                strip_tags(clause, self.gestures)):
+            # 訂正への答え直しでは、前置き（うーん、そうね…）を読み上げず、
+            # 変更点を含む実質的な文節から鳴らす。文脈（cache/history）には残す。
+            log.info('skip filler clause: %s', clause[:40])
+            return
+        if self.on_clause is not None:
+            self.on_clause(clause)
+
+    def transcribe(self, pcm, callback):
+        """文字起こしを 1 件予約する（ASR の待ち行列が満杯なら False）。"""
+        if self.transcriber is None or not pcm:
+            return False
+        return self.transcriber.submit(pcm, callback)
+
+    def user_audio(self):
+        """確定したターンの音声（訂正の音声ブロックを開くと消える）。"""
+        return self._audio_pcm
+
+    def finish_model_turn(self, on_user_text=None):
+        text = strip_tags(self.emitted, self.gestures).strip()
+        if text:
+            turn = {'user': self._text_user or None, 'assistant': text}
+            with self.lock:
+                self.turns.append(turn)
+            audio = self._audio_pcm
+            if not turn['user'] and self.transcriber is not None and audio:
+                self.transcriber.submit(
+                    audio, lambda transcript: self._set_user_text(turn, transcript, on_user_text))
+        self._compact()
+        # このターンの音声トークンは文字起こし（history）へ畳んだ。KV キャッシュを解放して
+        # 次のターンへ持ち越さない（長時間でも cache が伸びない）。
+        self.reset()
+        try:
+            self.torch.cuda.empty_cache()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_user_text(self, turn, transcript, on_user_text=None):
+        with self.lock:
+            turn['user'] = transcript
+        self._compact()
+        if on_user_text is not None:
+            on_user_text(transcript)   # 操作画面のチャット欄へ出す（履歴の更新とは別）
+
+    def _compact(self):
+        """古いターンをテキスト要約へ畳む（音声トークンはターン終了時に捨てている）。"""
+        with self.lock:
+            while len(self.turns) > max(1, self.history_turns):
+                old = self.turns.pop(0)
+                piece = summarize_turn(old)
+                self.summary = (self.summary + ' / ' + piece).strip(' /')
+                if len(self.summary) > self.summary_max_chars:
+                    self.summary = self.summary[-self.summary_max_chars:]
+
+    def stats(self):
+        mtp_seconds = self.mtp_draft_s + self.mtp_verify_s
+        return {'gemma_mode': self.mode, 'generating': self.generating,
+                'turns': len(self.turns), 'summary_chars': len(self.summary),
+                'speculative': self.speculative,
+                'tick_ms_last': self.tick_ms[-1] if self.tick_ms else None,
+                'mtp_enabled': self.mtp_enabled, 'mtp_active': self.mtp_active,
+                'mtp_k': self.mtp_k, 'mtp_rounds': self.mtp_rounds,
+                'mtp_proposed': self.mtp_proposed, 'mtp_accepted': self.mtp_accepted,
+                'mtp_accept_rate': (round(self.mtp_accepted / self.mtp_proposed, 4)
+                                    if self.mtp_proposed else None),
+                'mtp_tok_s': (round(self.mtp_generated / mtp_seconds, 2)
+                              if mtp_seconds > 0 else None),
+                'mtp_fallbacks': self.mtp_fallbacks,
+                'mtp_fallback_reason': self.mtp_fallback_reason}
+
+
+class AtdSession:
+    """fishaudio/realtime1-mini-atd の 320ms ストリーミング判定。"""
+
+    def __init__(self, model_dir, device='cuda', quant='4bit', preroll=4):
+        import numpy as np
+        import torch
+        model_dir = str(Path(model_dir).expanduser())
+        sys.path.insert(0, model_dir)
+        import audio_mel
+        import streaming_engine as se
+        if quant == '4bit':
+            from transformers import BitsAndBytesConfig
+            bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4',
+                                     bnb_4bit_compute_dtype=torch.bfloat16,
+                                     bnb_4bit_use_double_quant=True)
+            real = se.AutoModel
+
+            class _AM:
+                @staticmethod
+                def from_pretrained(*a, **k):
+                    k['quantization_config'] = bnb
+                    k.pop('dtype', None)
+                    k['dtype'] = torch.bfloat16
+                    k['local_files_only'] = True
+                    return real.from_pretrained(*a, **k)
+
+            se.AutoModel = _AM
+        self.np = np
+        self.layout = audio_mel
+        self.engine = se.AtdStreamingEngine(model_dir, device=device, preroll_chunks=preroll)
+        self.engine.warmup(3)
+
+    def available_samples(self, chunk):
+        """chunk 番号の判定に必要な、累積のサンプル数（320ms ではない）。"""
+        return self.layout.chunk_available_at_samples(chunk)
+
+    def step(self, pcm, playing):
+        samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32) / 32768.0
+        return self.engine.step(samples, playing=bool(playing))
+
+    def reset(self):
+        self.engine.reset()
+
+
+class EngineServer:
+    """1 本の TCP 接続で本体と話す。接続が切れてもモデルは常駐したまま待つ。"""
+
+    def __init__(self, engine, hello, host='127.0.0.1', port=17965):
+        self.engine = engine
+        self.hello = hello
+        self.host = host
+        self.port = port
+        self.out = queue.Queue()
+        self.client = None
+        self.mic_frames = 0
+        self.mic_bytes = 0
+        self.state = threading.Lock()
+        self.writing = threading.Lock()
+        self.sending = threading.Thread(target=self._write_loop, daemon=True)
+        self.sending.start()
+        self.pumping = threading.Thread(target=self._pump_loop, daemon=True)
+        self.pumping.start()
+
+    def send(self, message):
+        log.info('send %s (%s bytes of wav)', message.get('type'), len(message.get('wav') or ''))
+        self.out.put(message)
+
+    def _write_loop(self):
+        while True:
+            message = self.out.get()
+            if message is None:
+                return
+            with self.writing:
+                sock = self.client
+                if sock is None:
+                    continue
+                try:
+                    sock.sendall((json.dumps(message, ensure_ascii=False) + '\n').encode('utf-8'))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning('send failed (%s): %s', message.get('type'), exc)
+                    self.client = None
+
+    def _pump_loop(self):
+        while True:
+            time.sleep(0.05)
+            if self.client is None:
+                continue
+            with self.state:
+                try:
+                    self.engine.pump()
+                except Exception:  # noqa: BLE001  1 回の失敗で常駐を止めない
+                    log.exception('generation pump failed; resetting the turn')
+                    self.engine.reset()
+
+    def serve_forever(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((self.host, self.port))
+        server.listen(1)
+        log.info('duplex engine listening on %s:%s', self.host, self.port)
+        while True:
+            conn, _ = server.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with self.writing:
+                self.client = conn
+            log.info('server connected')
+            self.send(dict(self.hello()))
+            try:
+                self._handle(conn)
+            finally:
+                with self.writing:
+                    if self.client is conn:
+                        self.client = None
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                with self.state:
+                    self.engine.reset()
+                log.info('server disconnected')
+
+    def _handle(self, conn):
+        buf = b''
+        while True:
+            try:
+                data = conn.recv(65536)
+            except OSError:
+                return
+            if not data:
+                return
+            buf += data
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                if line.strip():
+                    try:
+                        message = json.loads(line.decode('utf-8'))
+                        with self.state:
+                            self._dispatch(message)
+                    except (ValueError, KeyError) as exc:
+                        log.warning('bad message: %s', exc)
+                    except Exception:  # noqa: BLE001  1 ターンの失敗で接続を落とさない
+                        log.exception('message handling failed; resetting the turn')
+                        with self.state:
+                            self.engine.reset()
+
+    def _dispatch(self, message):
+        kind = message.get('type')
+        if kind == 'mic':
+            pcm = base64.b64decode(message['pcm'])
+            self.mic_frames += 1
+            self.mic_bytes += len(pcm)
+            if self.mic_frames == 1 or self.mic_frames % 50 == 0:
+                log.info('mic received frames=%d bytes=%d', self.mic_frames, self.mic_bytes)
+            self.engine.feed_mic(pcm)
+        elif kind == 'playing':
+            self.engine.set_playing(bool(message.get('playing')))
+        elif kind == 'text':
+            self.engine.submit_text(message.get('text', ''))
+        elif kind == 'session':
+            log.info('session received')
+            self.engine.session.set_prompt(message.get('system_prompt', ''),
+                                           message.get('gestures') or ())
+            self.engine.reset()
+            self.send({'type': 'session_ok'})
+        elif kind == 'reset':
+            self.engine.reset()
+        elif kind == 'stats':
+            self.send({'type': 'stats', **self.engine.stats()})
+        else:
+            log.warning('unknown message type: %r', kind)
+
+
+def check_free_vram(min_gib):
+    try:
+        out = subprocess.check_output(
+            ['/usr/lib/wsl/lib/nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits'],
+            stderr=subprocess.DEVNULL, text=True)
+        free = int(out.splitlines()[0])
+    except Exception:  # noqa: BLE001
+        return None
+    if free < min_gib * 1024:
+        raise SystemExit('GPU の空きが %d MiB しかありません（%d GiB 必要）。他の GPU 利用者を止めてください。'
+                         % (free, min_gib))
+    return free
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--config', default='config.toml')
+    ap.add_argument('--host', default=None)
+    ap.add_argument('--port', type=int, default=None)
+    ap.add_argument('--device', default='cuda')
+    args = ap.parse_args()
+
+    import tomllib
+    # 重みはダウンロード済みのローカルディレクトリだけを使う。直接実行時も Hub を参照しない。
+    os.environ['HF_HUB_OFFLINE'] = '1'
+    os.environ['TRANSFORMERS_OFFLINE'] = '1'
+    os.environ['HF_DATASETS_OFFLINE'] = '1'
+    os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
+    config_path = Path(args.config)
+    root = config_path.resolve().parent
+    config = tomllib.loads(config_path.read_text(encoding='utf-8')).get('duplex', {})
+
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    check_free_vram(float(config.get('min_free_vram_gib', 20)))
+
+    host = args.host or config.get('engine_host', '127.0.0.1')
+    port = args.port or int(config.get('engine_port', 17965))
+
+    def resolve(value):
+        if not value:
+            return value
+        expanded = os.path.expanduser(value)
+        return expanded if os.path.isabs(expanded) else str((root / expanded).resolve())
+
+    atd_dir = resolve(config.get('atd_dir', 'models/realtime1-mini-atd'))
+    gemma_dir = resolve(config.get('gemma_dir', 'models/gemma-4-E4B-it'))
+    assistant_dir = resolve(config.get('mtp_assistant_dir', 'models/gemma-4-E4B-it-assistant'))
+    speech_binary = resolve(config.get('speech_binary', '~/GPU/EvenHub-app/speech.cpp/build/speech'))
+    for label, path in [('ATD', atd_dir), ('Gemma', gemma_dir)]:
+        if not Path(path).is_dir():
+            raise SystemExit(f'{label} のローカルモデルがありません: {path}\n'
+                             '自動ダウンロードは行いません。config.toml のパスを確認してください。')
+    if config.get('mtp_enabled', True) and not Path(assistant_dir).is_dir():
+        log.warning('MTP assistant のローカルモデルがありません: %s（通常生成へ切り替えます）', assistant_dir)
+    if not Path(speech_binary).is_file():
+        raise SystemExit(f'speech.cpp の実行ファイルがありません: {speech_binary}')
+
+    t0 = time.time()
+    atd = AtdSession(atd_dir, device=args.device, quant=config.get('atd_quant', '4bit'))
+    log.info('ATD loaded in %.1fs', time.time() - t0)
+
+    synth = ClauseSynthesizer(
+        speech_binary,
+        config.get('speech_model', 'irodori-tts:q8_0'),
+        device=config.get('speech_device', 'gpu'),
+        steps=int(config.get('speech_steps', 24)),
+        reference=resolve(config.get('speech_reference')) if config.get('speech_reference') else None,
+        seed=int(config.get('speech_seed', 42)),
+        ack_phrases=config.get('ack_phrases'))
+
+    def on_clause(text):
+        spoken = strip_tags(text, session.gestures)
+        synth.commit(spoken, text)
+        # 操作画面のチャット欄へ、読み上げる文節をそのまま 1 行ずつ出す。
+        engine.chat_reply_clause(spoken)
+
+    def on_spec_clause(item):
+        # ドラフトの文節は、合成だけ先に済ませて WAV を保持する（まだ表に出さない）。
+        synth.commit(item['spoken'], item['text'], speculative=True)
+
+    transcriber = None
+    asr_model = config.get('asr_model', 'parakeet-tdt_ctc-0.6b-ja:q4_k')
+    if asr_model:
+        transcriber = TranscriptWorker(
+            speech_binary,
+            asr_model, device=config.get('asr_device', 'cpu'),
+            threads=int(config.get('asr_threads', 4)))
+
+    session = GemmaSession(gemma_dir,
+                           max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
+                           history_turns=int(config.get('history_turns', 4)),
+                           transcriber=transcriber, on_spec_clause=on_spec_clause,
+                           summary_max_chars=int(config.get('summary_max_chars', 400)),
+                           mtp_enabled=bool(config.get('mtp_enabled', True)),
+                           mtp_assistant_dir=assistant_dir,
+                           mtp_k=int(config.get('mtp_k', 2)))
+    log.info('Gemma loaded in %.1fs', time.time() - t0)
+
+    engine = DuplexEngine(atd, session, synth, lambda message: server.send(message),
+                          grace_chunks=int(config.get('grace_chunks', 4)),
+                          tokens_per_second=float(config.get('tokens_per_second', 6.25)),
+                          draft_tokens_per_second=float(config.get('draft_tokens_per_second', 16.0)),
+                          mic_gate_while_playing=bool(config.get('mic_gate_while_playing', False)),
+                          ack_enabled=bool(config.get('ack_enabled', True)),
+                          keep_clause_min_logprob=float(config.get('keep_clause_min_logprob', -0.9)),
+                          keep_clauses=int(config.get('keep_clauses', 4)),
+                          provisional_grace_chunks=int(config.get('provisional_grace_chunks', 2)),
+                          partial_draft_after_s=float(config.get('partial_draft_after_s', 1.5)))
+
+    def on_synth_message(message):
+        if message.pop('speculative', False):
+            engine.spec_wavs[message.get('text', '')] = base64.b64decode(message['wav'])
+        else:
+            server.send(message)
+
+    synth.on_message = on_synth_message
+    synth.start()
+    log.info('speech worker ready in %.1fs (ack %d phrases in %.1fs)',
+             synth.startup_s, len(synth.ack_wavs), synth.ack_startup_s or 0.0)
+
+    hello = lambda: {'type': 'ready', 'speech_startup_s': synth.startup_s,
+                     'ack_phrases': len(synth.ack_wavs),
+                     'vram_gb': round(session.torch.cuda.memory_allocated() / 1e9, 3),
+                     'mtp_enabled': session.mtp_enabled, 'mtp_active': session.mtp_active,
+                     'mtp_k': session.mtp_k,
+                     'mtp_fallback_reason': session.mtp_fallback_reason,
+                     'sample_rate': SR}
+    server = EngineServer(engine, hello, host, port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        synth.close()
+        if transcriber is not None:
+            transcriber.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

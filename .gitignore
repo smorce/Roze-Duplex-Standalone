@@ -1,0 +1,29 @@
+.venv-*/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.py[cod]
+node_modules/
+.runtime/
+test-results/
+playwright-report/
+.DS_Store
+
+# モデル・参照音声は配布しない（既定はリポジトリ外のローカルモデル）。
+models/
+*.safetensors
+*.gguf
+*.ckpt
+*.pth
+assets/reference.wav
+
+# ローカル設定と秘密情報。
+.env
+.env.*
+!.env.example
+config.local.toml
+*.pem
+*.key
+secrets/
+.cache/

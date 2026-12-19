@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Roze Duplex Standalone</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="layout">
+    <section class="stage" aria-label="ロゼの映像と文字起こし">
+      <div class="portrait">
+        <img id="idle" class="rose-image" src="/assets/idle.png" alt="待機中のロゼ">
+        <img id="mouth" class="rose-image" src="/assets/closed.jpg" alt="" hidden>
+        <span id="vowel" class="sr-only">待機</span>
+      </div>
+
+      <div class="transcript-stack">
+        <section class="transcript user-transcript" aria-label="最新のユーザー発話">
+          <div class="transcript-heading">
+            <span class="speaker-dot user-dot" aria-hidden="true"></span>
+            <strong>USER</strong>
+            <span id="userTranscriptTime" class="transcript-time">--:--</span>
+            <p id="userTranscript">マイクまたはテキストで話しかけてください</p>
+          </div>
+          <div class="wave-row">
+            <canvas id="userWave" aria-label="ユーザーの音声波形"></canvas>
+            <span id="userDuration">0:00 / 0:00</span>
+          </div>
+        </section>
+
+        <section class="transcript assistant-transcript" aria-label="最新のロゼの返答">
+          <div class="transcript-heading">
+            <span class="speaker-dot assistant-dot" aria-hidden="true"></span>
+            <strong>ロゼ</strong>
+            <span id="assistantTranscriptTime" class="transcript-time">--:--</span>
+            <p id="assistantTranscript">ロゼの返答がここに表示されます</p>
+          </div>
+          <div class="wave-row">
+            <canvas id="assistantWave" aria-label="ロゼの音声波形"></canvas>
+            <span id="assistantDuration">0:00 / 0:00</span>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="controls">
+        <span id="playbackStatus" class="state-pill">idle</span>
+        <button id="micButton" type="button">マイク</button>
+        <button id="clearButton" class="secondary" type="button">クリア</button>
+      </div>
+
+      <header class="profile">
+        <span class="profile-avatar avatar-crop"><img src="/assets/idle.png" alt=""></span>
+        <div>
+          <h1>ロゼ</h1>
+          <p><span id="engineDot" class="online-dot" aria-hidden="true"></span><span id="engineStatus">接続待ち</span></p>
+        </div>
+        <span id="mtpStatus" class="mtp-status">MTP —</span>
+      </header>
+
+      <section id="chat" class="chat" aria-label="会話履歴" aria-live="polite"></section>
+      <p id="notice" class="notice">話しかけるか、下の入力欄からメッセージを送信してください。</p>
+
+      <form id="textForm" class="text-form">
+        <label class="sr-only" for="textInput">ロゼへのメッセージ</label>
+        <input id="textInput" name="message" type="text" maxlength="4000" placeholder="メッセージを入力" autocomplete="off">
+        <button id="sendButton" class="send-button" type="submit" aria-label="送信">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 20 18-8L3 4l3 6 9 2-9 2-3 6Z"></path></svg>
+        </button>
+      </form>
+    </aside>
+  </main>
+
+  <script src="/lipsync-core.js"></script>
+  <script src="/mic.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# RTX 4090 + 旧ドライバの実測環境では torch 2.9.1+cu128 を使用。
+# インストール手順は README を参照（GPU ドライバの更新は不要）。
+torch==2.9.1
+transformers==5.27.1
+accelerate>=1.12,<2
+bitsandbytes>=0.49,<1
+numpy>=2.2,<3
+soundfile>=0.13,<1
+safetensors>=0.7,<1
