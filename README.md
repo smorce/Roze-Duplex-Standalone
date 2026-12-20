@@ -1,4 +1,20 @@
+WSL2のターミナルで、リポジトリのフォルダから1本で起動できます。
+
+起動:
+```
+cd "/mnt/c/Users/kbpsh/OneDrive/ドキュメント/Playground/Roze-Duplex-Standalone"
+ROZE_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv-server/bin/python" ./start.sh
+```
+これでMagnitude、engine＋音声sidecar、Webサーバーが順に立ち上がります。readyになったらブラウザで http://127.0.0.1:17963 を開いてください。
+
+停止は、起動したターミナルで Ctrl+C を1回です。全プロセスが閉じます。
+
+いま既にこちらで起動済みのものが動いているので、試すだけならブラウザを開くだけで大丈夫ですシロ〜。
+
+
 # Roze Duplex Standalone
+
+https://github.com/smorce/Roze-Duplex-Standalone
 
 AITuber Full-duplex の音声会話系を、配信プラットフォームから切り離したスタンドアロンアプリです。
 ローカルにダウンロード済みのモデルを使い、ブラウザのマイクとテキスト入力の両方からロゼと会話できます。
