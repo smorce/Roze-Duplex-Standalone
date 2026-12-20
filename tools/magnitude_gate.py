@@ -22,6 +22,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.request
 from pathlib import Path
 
 import websockets
@@ -75,6 +76,12 @@ async def wait_utterance(recorder, timeout):
 FRAME = 4096
 
 
+def clear_session(base):
+    request = urllib.request.Request(base + '/api/clear', data=b'', method='POST')
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read().decode())
+
+
 async def stream_overlay(base, first, second, recorder, speed, delay=1.2, post_s=6.0):
     """A を送り、`delay` 秒の無音のあと B を重ねる（A の返答生成中に割り込む）。"""
     uri = base.replace('http', 'ws') + '/ws/mic'
@@ -101,6 +108,9 @@ async def stream_overlay(base, first, second, recorder, speed, delay=1.2, post_s
 
 
 async def run(base, pcm_a, *, scenario, pcm_b=None, speed=1.0, tail=8.0, delay=1.8):
+    # 各シナリオを独立させる。前の返答履歴・再生待ちが次の ATD 判定へ漏れないようにする。
+    await asyncio.to_thread(clear_session, base)
+    await asyncio.sleep(0.2)
     status_before = await wait_for_session(base)
     recorder = GateRecorder()
     stop = asyncio.Event()
@@ -131,11 +141,10 @@ def judge(scenario, result, expect=None):
         detail = {'replies': len(result['replies']), 'utterances': result['utterances']}
     elif scenario == 'correction':
         # 訂正音声を返答の再生中に重ね、最終応答に新しい数が出ることを合格にする。
-        # 割り込み（clear）が起きたかは記録だけする（返答が短いと、生成の完了が
-        # 再生開始より先になり、ATD は「次のターン」として扱う。現行経路も同じ）。
+        # 短い返答でも再生待ちの間は割り込めるため、clear も合格条件にする。
         pattern = num_regex(expect) if expect else None
         found = bool(pattern and re.search(pattern, text))
-        ok = bool(found and result['replies'])
+        ok = bool(found and result['replies'] and result['clears'] >= 1)
         detail = {'expect': expect, 'found': found, 'clears': result['clears'],
                   'reply': text}
     elif scenario == 'backchannel':
@@ -164,6 +173,8 @@ def main(argv=None):
     parser.add_argument('--post-silence', type=float, default=6.0)
     parser.add_argument('--overlay-delay', type=float, default=1.8,
                         help='A のあと、割り込み音声 B を重ねるまでの無音（秒）')
+    parser.add_argument('--backchannel-delay', type=float, default=3.0,
+                        help='相づちの前に返答再生を始めるための無音（秒）')
     parser.add_argument('--out')
     args = parser.parse_args(argv)
 
@@ -201,8 +212,9 @@ def main(argv=None):
                     raise SystemExit('backchannel の wav がありません（--backchannel か --dir）')
                 pcm_b = load_pcm(backchannel)
         print('=== %s ===' % scenario, flush=True)
+        delay = args.backchannel_delay if scenario == 'backchannel' else args.overlay_delay
         result = asyncio.run(run(args.base, pcm_a, scenario=scenario, pcm_b=pcm_b,
-                                 speed=args.speed, tail=args.tail, delay=args.overlay_delay))
+                                 speed=args.speed, tail=args.tail, delay=delay))
         ok, detail = judge(scenario, result, expect)
         passed = passed and ok
         results[scenario] = {'ok': ok, 'detail': detail, 'replies': result['replies'],

@@ -9,10 +9,10 @@ enabled = true
 engine_host = "127.0.0.1"
 engine_port = 17965
 
-# 返答を作る経路。既定は現行の transformers（Gemma + MTP）。
-# "magnitude" にすると fork した magnitude-engine（別プロセス、既定 10101）へ
-# 音声行を注入して返答を作る。手順は docs/magnitude.md を参照。
-llm = "transformers"
+# 返答を作る経路。既定は Magnitude（fork + live KV 追記）。
+# 現行へ戻すときは "transformers"（Gemma 4bit + MTP）を指定する。
+# "magnitude" 未起動時は明示エラーで終了し、黙って transformers へは切り替わらない。
+llm = "magnitude"
 
 grace_chunks = 4
 provisional_grace_chunks = 2
@@ -62,6 +62,11 @@ persona = """
 [magnitude]
 # fork した magnitude-engine（`--port 10101`）の待受。
 base_url = "http://127.0.0.1:10101"
+# ./start-magnitude.sh / ./start.sh が使う fork バイナリと GGUF。
+engine_binary = "~/env2/work/aituber-fullduplex/magnitude-src/inference/target/release/magnitude-engine"
+inference_model = "~/.magnitude/models/hub/models--unsloth--gemma-4-E4B-it-qat-GGUF/snapshots/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+inference_projector = "~/.magnitude/models/hub/models--unsloth--gemma-4-E4B-it-qat-GGUF/snapshots/8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265/mmproj-F16.gguf"
+cache_dir = "~/.magnitude/cache/kernels"
 # 音声塔を回す Python（torch + transformers が入っている .venv）。
 sidecar_python = "~/env2/work/aituber-fullduplex/.venv/bin/python"
 # 音声塔と chat template を読むディレクトリ（未指定なら gemma_dir）。

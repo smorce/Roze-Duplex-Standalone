@@ -3,7 +3,7 @@
 `[duplex] llm = "magnitude"` にすると、返答の生成を
 [magnitudedev/magnitude](https://github.com/magnitudedev/magnitude)（Apache-2.0）の
 推論エンジンへ切り替えます。ATD（発話の区切り・割り込み）と speech.cpp（TTS / ASR）は
-現行経路と同じものを使います。既定は `"transformers"`（現行）のままです。
+現行経路と同じものを使います。既定は `"magnitude"` で、`"transformers"` に戻すこともできます。
 
 現行経路との違い:
 
@@ -73,6 +73,15 @@ cargo build --release -p magnitude-engine-cli --bin magnitude-engine
 
 ## 3. エンジンを起動する
 
+`config.toml` の `engine_binary` / `inference_model` / `inference_projector` を環境に合わせれば、
+次のスクリプトで起動できます。
+
+```sh
+./start-magnitude.sh
+```
+
+直接実行する場合:
+
 ```sh
 M=~/.magnitude/models/hub/models--unsloth--gemma-4-E4B-it-qat-GGUF/snapshots/<sha>
 magnitude-engine \
@@ -99,6 +108,18 @@ sidecar は `[magnitude] sidecar_python` の Python（torch + transformers）で
 起動時に 1 回 warmup を払います（最初の tick が 3.3 秒かかるため。実測）。
 
 現行 engine と同時起動はできません（現行は空き VRAM 20GiB を要求）。
+Magnitude の `/health` は engine 起動前に確認します。未起動時は明示エラーで終了し、
+Transformers へ自動フォールバックしません。
+
+## 4.5 全プロセスを 1 コマンドで起動する
+
+```sh
+DUPLEX_PYTHON=~/env2/work/aituber-fullduplex/.venv/bin/python ./start.sh
+```
+
+Magnitude serve → duplex engine（音声 sidecar を子プロセス起動）→ Web server の順に ready を待ちます。
+Ctrl+C で、このスクリプトが起動したプロセスをまとめて停止します。起動済みの Magnitude は再利用し、
+その場合は終了対象に含めません。
 
 ## 5. 確認する
 
@@ -126,8 +147,8 @@ python spikes/s15_magnitude_session.py --limit 10 --out spikes/out/s15_session.j
 - 生成中の KV 追記・crop は `live_kv = true`（既定）で使う。`false` にすると S15 の
   投げ直し経路へ戻る。追記はラウンド境界なので、音声がモデルに届くまで最大 1 ラウンド待つ。
 - 文節の先読み再利用（`keep_speculative`）はしない（捨てるだけ）。
-- 短い返答では、生成の完了が再生開始より先になり、ATD は割り込みではなく
-  「次のターン」として扱う（現行経路と同じ競合。S15 参照）。
+- 返答の文節を再生キューへ渡したあとは、`playing=True` の前でも再生待ちとして割り込みを受け付ける。
+  再生終了まで `generation_done` を保持するのは両経路共通の状態管理。
 - tick 予算の主コストは **sidecar（5.76s 窓の音声塔）**。追記そのものは 6〜24 行で
   p50 9ms 前後（行数にほぼ依存しない）。窓を短くすると行が変わる（S16 実測）ので、
   窓の短縮は品質検証とセットでしか行わない。

@@ -38,6 +38,22 @@ GEMMA_WINDOW = int(5.76 * SR)
 AUDIO_SPAN = '<|audio><|audio|><audio|>'
 
 
+def check_magnitude_ready(base_url, timeout=5.0):
+    """起動前に fork の health を確認する。未起動時に transformers へは落とさない。"""
+    url = base_url.rstrip('/') + '/health'
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            if response.status != 200:
+                raise RuntimeError('Magnitude engine の /health が HTTP %d を返しました: %s'
+                                   % (response.status, url))
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, 'reason', exc)
+        raise RuntimeError(
+            'Magnitude engine に接続できません: %s（%s）。'
+            '`./start-magnitude.sh` を先に起動するか、`./start.sh` でまとめて起動してください。'
+            'transformers 経路へは自動で切り替えません。' % (url, reason)) from None
+
+
 def _shared():
     """duplex_engine.py の文節処理をそのまま使う（単体実行時は __main__ 側）。"""
     module = sys.modules.get('__main__')
@@ -213,6 +229,7 @@ class MagnitudeSession:
         self.correction_mode = False
         self._generated = 0
         self._snapshot = 0
+        self.draft_base = 0
         self._queue = []
         self._round_active = False
         self._round_stopped = False
@@ -354,9 +371,11 @@ class MagnitudeSession:
 
     def provisional_finalize(self):
         """eager end で確定を待たずにドラフトを始める（捨てる前提の下書き）。"""
-        if self.live_kv and self._live_id is not None:
-            # 訂正 span がまだ伸びる間は model ターンを閉じない。
+        if self.live_kv:
+            # live 中は model ターンを閉じられない。投げ直しへ落ちた場合も、
+            # 訂正の後半を聞く前に空の下書きを確定しないよう、最終確定まで待つ。
             return
+        self.draft_base = self._generated
         self._start_correction_reply(speculative=True)
 
     def finalize_correction(self):

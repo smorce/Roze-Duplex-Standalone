@@ -4,7 +4,8 @@ AITuber Full-duplex の音声会話系を、配信プラットフォームから
 ローカルにダウンロード済みのモデルを使い、ブラウザのマイクとテキスト入力の両方からロゼと会話できます。
 
 - ATD（`fishaudio/realtime1-mini-atd`、bnb 4bit）で発話終了・相づち・割り込みを判定
-- Gemma 4 E4B-it（bnb 4bit）へ 480ms ごとに音声を注入し、MTP **k=2** で返答を生成
+- 既定は fork した **Magnitude + Gemma 4 E4B QAT**。480ms ごとの音声行を、生成中の同じ KV へ追記
+- 設定で従来の Transformers（Gemma 4 E4B-it bnb 4bit + MTP **k=2**）へ戻せる
 - テキスト入力を同じ会話履歴へ入れ、音声と共通の Gemma・TTS・口パク経路で返答
 - speech.cpp の常駐 GPU worker（Irodori-TTS q8_0、steps=24）で文節ごとに合成
 - 聞きながらのドラフト、割り込み後の答え直し、相づち、古い会話の抽出要約への畳み込み
@@ -24,13 +25,15 @@ server.py + duplex_runtime.py（Windows または WSL）
     ▼
 duplex_engine.py（WSL）
     ├─ ATD 4bit
-    ├─ Gemma 4 E4B-it 4bit + MTP assistant k=2
+    ├─ 音声塔 sidecar（5.76s 窓 → 音声行）
+    ├─ magnitude-engine :10101（fork、GGUF QAT、live KV 追記）
     ├─ speech.cpp 常駐 GPU TTS worker
     └─ speech.cpp ASR（CPU、Parakeet Japanese）
 ```
 
 配信プラットフォーム側の 17863／17865 とは別に、**Web=17963、engine=17965** を使います。
-TTS は TCP サーバーではなく、engine の子プロセスとして常駐します。
+TTS と音声塔 sidecar は engine の子プロセスとして常駐します。Magnitude は独立プロセスです。
+従来経路を選んだ場合は、Magnitude / sidecar の代わりに Gemma 4bit + MTP assistant を in-process で使います。
 
 ## 必要なもの
 
@@ -38,11 +41,11 @@ TTS は TCP サーバーではなく、engine の子プロセスとして常駐�
 
 - Windows + WSL2 Ubuntu 24.04（実測環境）
 - NVIDIA RTX 4090 24GB 相当
-- engine 起動前の空き VRAM は **20GiB 以上**（`min_free_vram_gib`）
+- 既定の Magnitude 経路では、engine 起動前の空き VRAMは **10GiB 以上**（`min_free_vram_gib`）
 - GPU ドライバの更新は不要です。従来の実測環境は driver 528.24 / CUDA 12.0 です。
 
-S7 の実測では、Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の ready 時使用量は 13.4GiB でした。
-ただし、別の GPU 利用者との同時起動や生成時の余裕を確保するため、既定では空き 20GiB を要求します。
+Magnitude 本体は約 6.0GiB、音声塔 sidecar は約 1GiB です。従来の Transformers 経路では、
+Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の ready 時使用量は 13.4GiB で、空き 20GiB を要求します。
 別のアプリが GPU を使用中なら、先にそちらの利用を調整してください。
 
 ### モデル / 外部プログラム
@@ -53,6 +56,7 @@ S7 の実測では、Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の read
 |---|---|
 | ATD | `~/env2/work/aituber-fullduplex/models/realtime1-mini-atd` |
 | Gemma 4 E4B-it | `~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it` |
+| Magnitude fork / QAT GGUF | `[magnitude] engine_binary` / `inference_model` / `inference_projector` |
 | MTP assistant | `~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it-assistant` |
 | speech.cpp | `~/GPU/EvenHub-app/speech.cpp/build/speech` |
 | TTS | `irodori-tts:q8_0`、worker protocol 3、GPU、steps=24 |
@@ -68,6 +72,7 @@ S7 の実測では、Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の read
 Gemma / MTP / ATD の Transformers 読み込みはローカルファイルだけを使います。
 ATD・Gemma・MTP のディレクトリや speech.cpp が見つからない場合は、自動取得せず終了します。
 speech.cpp 側の TTS / ASR モデルも、起動前にローカルキャッシュへ用意してください。
+Magnitude の fork 適用・ビルド・QAT GGUF の指定は [docs/magnitude.md](docs/magnitude.md) を参照してください。
 
 ### モデルと実行プログラムの入手先
 
@@ -130,13 +135,36 @@ py -3.12 -m venv .venv-server
 
 ## 起動
 
-### 1. engine を起動（WSL）
+### まとめて起動（WSL、既定の Magnitude 経路）
 
 ```bash
-./start-engine.sh
+DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ./start.sh
 ```
 
-既存 Python を使う場合は `DUPLEX_PYTHON` を付けます。
+これ 1 本で **Magnitude serve → duplex engine＋音声 sidecar → Web server** の順に起動し、
+各プロセスの ready を待ちます。Magnitude がすでに起動していればそれを再利用します。
+ブラウザで `http://127.0.0.1:17963` を開いてください。停止は **Ctrl+C** で、起動した全プロセスを閉じます。
+
+Magnitude 未起動時に `start-engine.sh` を単独実行した場合は、接続先と `start-magnitude.sh` を示す
+エラーで終了します。**黙って Transformers へフォールバックしません。**
+
+### 個別に起動する場合
+
+```bash
+# ターミナル 1: fork + QAT GGUF
+./start-magnitude.sh
+
+# ターミナル 2: ATD + 音声 sidecar + TTS / ASR
+DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ./start-engine.sh
+
+# ターミナル 3: Web
+./start-server.sh
+```
+
+### Transformers 経路へ戻す場合
+
+`config.toml` で `[duplex] llm = "transformers"` に変更し、engine と server を起動します。
+Magnitude serve と音声 sidecar は使いません。
 
 ```bash
 DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ./start-engine.sh
@@ -145,9 +173,7 @@ DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ./start-engi
 モデルロードと相づち音声の事前合成が終わり、`duplex engine listening on 127.0.0.1:17965` が出るまで待ちます。
 空き VRAM が足りない場合は、モデルをロードせず終了します。
 
-### 2. サーバーを起動
-
-Windows PowerShell:
+Windows PowerShell で server だけを起動する場合:
 
 ```powershell
 .\start-server.ps1
@@ -159,7 +185,7 @@ WSL:
 ./start-server.sh
 ```
 
-### 3. ブラウザで開く
+### ブラウザで開く
 
 ```text
 http://127.0.0.1:17963
@@ -177,10 +203,10 @@ http://127.0.0.1:17963
 
 ## 停止
 
-1. サーバーのターミナルで **Ctrl+C**。
-2. engine のターミナルで **Ctrl+C**。
+`start.sh` を使った場合は、そのターミナルで **Ctrl+C** を 1 回押します。
+個別起動の場合は server、engine、Magnitude の各ターミナルで **Ctrl+C** を押します。
 
-engine 終了時に常駐 TTS worker も閉じます。配信プラットフォームのサーバー／engine は、
+engine 終了時に常駐 TTS worker と音声 sidecar も閉じます。配信プラットフォームのサーバー／engine は、
 この手順では起動も停止もしません。
 
 ## ファイル入力 / 疑似マイク
@@ -275,16 +301,17 @@ npm run test:browser
   この README は素材自体への新しいオープンライセンスを付与するものではありません。
 - `duplex_engine.py`、`duplex_runtime.py`、母音判定は AITuber Full-duplex の実装を元にしています。
 
-**自作コードの LICENSE は未決定で、このリポジトリにはまだ `LICENSE` を置いていません。**
+自作コードはリポジトリの `LICENSE`（MIT-0）を参照してください。
 公開時のコード利用条件と、キャラクター画像の公開・再配布権限は、リポジトリ管理者が別途確認する項目です。
 モデル・speech.cpp・参照音声は再配布していません。
 
 ## 確認済みの範囲と残項目
 
-- Python **69 件**、JavaScript **17 件**、Chromium 結合 **1 件**が成功。
+- Python **90 件**、JavaScript **17 件**が成功。Chromium 結合 **1 件**は S11 で成功済み。
 - Chromium 結合では、左 960px・右 480px、音声／テキストの会話 4 行、WAV 再生完了 2 件、
   再生失敗 0、母音「あ」の表示を実測。
-- この VM には GPU・実モデル・実マイクがないため、**実 ATD／Gemma／TTS を使った end-to-end は未実測**。
-  実機では `tools/file_gate.py --mic-only` とテキスト送信の双方を確認してください。
+- S17 の実機（WSL2 + RTX 4090）では、既定の Magnitude live_kv 経路で通常・訂正・相づち・沈黙の
+  ファイル入力ゲート 4/4 と、訂正反映 9/10 を確認。
+- **ユーザーの実マイク確認は未了**。実機では `tools/file_gate.py --mic-only` とテキスト送信の双方を確認してください。
 - 実マイクの AEC、長時間会話、複数回の割り込みは実機確認が必要です。
 - 同時に再生するのは最初に接続した 1 ページです。別ページを開いた場合は、先のページを閉じると再生権を引き継ぎます。

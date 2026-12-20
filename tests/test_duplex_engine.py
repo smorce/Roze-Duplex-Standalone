@@ -371,6 +371,37 @@ def test_barge_in_includes_audio_heard_during_the_reply():
     assert len(session.correction) >= duplex_engine.ATD_CHUNK * 2 * 6
 
 
+def test_live_kv_deferred_draft_finishes_correction_without_reset():
+    """live_kv は eager では生成を始めず、確定時に訂正を閉じても例外にしない。"""
+    class DeferredDraftSession(FakeSession):
+        live_kv = True
+
+        def provisional_finalize(self):
+            self.events.append('provisional_finalize')
+            # MagnitudeSession の live_kv は、訂正 span が伸びる間は model turn を閉じない。
+            self.block_active = True
+            self.generating = False
+
+    sent = []
+    atd = FakeAtd([OP.END])
+    session = DeferredDraftSession(tokens=50)
+    synth = FakeSynth()
+    engine = duplex_engine.DuplexEngine(atd, session, synth, sent.append,
+                                        grace_chunks=4, tick_samples=320)
+    engine.set_playing(True)
+    engine.feed_mic(chunk(5))
+    atd.events = [OP.TAKEN, OP.EAGER]
+    engine.feed_mic(chunk(2))
+    assert engine.collecting is True
+    assert 'abort_reply' not in session.events
+    assert engine.provisional is False and engine.correction_frozen is False
+    atd.events = [OP.END, None, None, None, None]
+    engine.feed_mic(chunk(5))
+    assert engine.collecting is False
+    assert 'finalize_correction' in session.events
+    assert engine.mode == 'model'
+
+
 def test_end_while_playback_continues_starts_a_new_turn():
     """生成は終わったが音声が鳴っている間の発話でも、再生を止めて次のターンへ移る。"""
     engine, atd, session, synth, sent = build([OP.END], tokens=1)
@@ -384,6 +415,47 @@ def test_end_while_playback_continues_starts_a_new_turn():
     assert engine.mode == 'user' and engine.generation_done is False
     engine.feed_mic(chunk(4))          # 新しい発話の end 猶予が満了
     assert session.events.count('finalize_user') == 2
+
+
+def test_short_reply_accepts_barge_in_before_playback_starts():
+    """生成完了が playing=True より先でも、再生待ちの返答を次のターンと混同しない。"""
+    engine, atd, session, synth, sent = build([OP.END], tokens=50)
+    engine.feed_mic(chunk(5))
+    engine.note_reply_playback()         # 文節を再生キューへ渡した（まだ playing=False）
+    session.tokens = 1
+    engine._generate(10)                 # 短い返答が再生開始前に生成完了
+    assert engine.mode == 'model'
+    assert engine.generation_done is True
+    assert engine.playback_pending is True
+
+    engine.set_playing(False)            # 再生開始前の状態通知では待機を解消しない
+    assert engine.mode == 'model' and engine.playback_pending is True
+    atd.events = [OP.TAKEN]
+    engine.feed_mic(chunk(1))
+    assert {'type': 'interrupt', 'reason': 'barge_in'} in sent
+    assert synth.cancelled == 1
+    assert engine.mode == 'user' and engine.generation_done is False
+    assert engine.playback_pending is False
+
+
+def test_pending_playback_closes_only_after_playback_ends():
+    engine, _, session, _, _ = build([OP.END], tokens=50)
+    engine.feed_mic(chunk(5))
+    engine.note_reply_playback()
+    session.tokens = 1
+    engine._generate(10)
+    engine.set_playing(True)
+    assert engine.playback_pending is False
+    assert engine.mode == 'model' and engine.generation_done is True
+    engine.set_playing(False)
+    assert engine.mode == 'idle' and engine.generation_done is False
+
+
+def test_empty_reply_does_not_wait_for_playback():
+    engine, _, _, _, _ = build([OP.END], tokens=1)
+    engine.feed_mic(chunk(5))
+    assert engine.playback_pending is False
+    assert engine.mode == 'idle' and engine.generation_done is False
 
 
 def test_pump_continues_generation_after_the_mic_stops():

@@ -7,9 +7,13 @@ import json
 import re
 import struct
 import threading
+import urllib.error
+from unittest import mock
+
+import pytest
 
 import magnitude_audio
-from magnitude_session import AUDIO_SPAN, MagnitudeAudio, MagnitudeSession
+from magnitude_session import AUDIO_SPAN, MagnitudeAudio, MagnitudeSession, check_magnitude_ready
 from tools.magnitude_gate import judge, num_regex
 
 TABLE = 'あいう。'   # 1 token = 1 文字。4 番目の token が文節の区切り。
@@ -151,6 +155,15 @@ def test_drop_draft_keeps_audio_and_reopens_the_block(tmp_path):
     assert len(session.spans) == 1
 
 
+def test_live_correction_defers_provisional_even_when_resubmitting(tmp_path):
+    session = build(tmp_path, max_tokens=16, live_kv=True)
+    session.begin_correction()           # live request が無いので投げ直し経路
+    session.provisional_finalize()
+    assert session.draft_base == 0
+    assert session.generating is False
+    assert session.block_active is True
+
+
 def test_max_tokens_stops_generation(tmp_path):
     session = build(tmp_path, max_tokens=2, round_tokens=4)
     session._post = lambda payload: {'tokens': [1, 2, 3, 4], 'finish': 'length'}
@@ -230,8 +243,28 @@ def test_gate_judge_accepts_kanji_numbers():
     assert ok and detail['found']
     ok, _ = judge('correction', {'replies': ['3個ね。'], 'utterances': 1, 'clears': 1}, '5個')
     assert not ok
+    ok, _ = judge('correction', {'replies': ['五個ね。'], 'utterances': 1, 'clears': 0}, '5個')
+    assert not ok                         # 次のターンへの分離を訂正の成功と混同しない
     assert judge('silence', {'replies': [], 'utterances': 0, 'clears': 0})[0]
     assert not judge('backchannel', {'replies': ['x'], 'utterances': 1, 'clears': 1})[0]
+
+
+def test_magnitude_preflight_fails_clearly_without_transformers_fallback():
+    error = urllib.error.URLError('connection refused')
+    with mock.patch('urllib.request.urlopen', side_effect=error):
+        with pytest.raises(RuntimeError) as caught:
+            check_magnitude_ready('http://127.0.0.1:10101')
+    message = str(caught.value)
+    assert './start-magnitude.sh' in message
+    assert 'transformers 経路へは自動で切り替えません' in message
+
+
+def test_magnitude_preflight_checks_health():
+    response = mock.MagicMock(status=200)
+    response.__enter__.return_value = response
+    with mock.patch('urllib.request.urlopen', return_value=response) as opened:
+        check_magnitude_ready('http://127.0.0.1:10101/')
+    assert opened.call_args.args[0] == 'http://127.0.0.1:10101/health'
 
 
 def test_live_round_filters_tokens_from_old_context_epochs(tmp_path):
