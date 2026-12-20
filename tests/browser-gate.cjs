@@ -76,18 +76,41 @@ test('疑似マイクから文字起こし・返答・実 WAV 再生・母音口
   for(let i=0;i<4;i++){mic.send(frame.buffer);await sleep(60);}
   mic.close();
 
+  // 発話検出で「あなた」の行が先に確保され、左下は聞き取り中の表示になる。
+  await page.waitForFunction(()=>{
+   const snapshot=RozeStandalone.snapshot();
+   return snapshot.chats.length>=2&&snapshot.chats.some(row=>row.pending);
+  },{},{timeout:15000});
+  const orderOf=()=>page.evaluate(()=>[...document.querySelectorAll('#chat .message')]
+   .map(row=>`${row.dataset.turn}:${row.dataset.reply}:${row.classList.contains('user')?'user':'assistant'}`));
+  const orderBefore=await orderOf();
+  assert.deepEqual(orderBefore,['1:1:user','1:1:assistant']);
+  assert.match(await page.locator('#userTranscript').textContent(),/聞き取り中/);
+
   await page.waitForFunction(()=>RozeStandalone.snapshot().playing,{},{timeout:15000});
   await page.waitForFunction(()=>RozeStandalone.snapshot().mouthSeen.includes('a'),{},{timeout:10000});
   fs.mkdirSync(path.join(root,'test-results'),{recursive:true});
   await page.screenshot({path:path.join(root,'test-results/mouth-a.png'),fullPage:true});
   await page.waitForFunction(()=>RozeStandalone.snapshot().completed>=1,{},{timeout:15000});
+  // 文字起こしは同じ行の中身だけを更新し、並び（あなた→ロゼ）を動かさない。
+  await page.waitForFunction(()=>RozeStandalone.snapshot().chats.some(
+   row=>row.role==='user'&&!row.pending&&row.text.includes('りんごを3個')));
   const snapshot=await page.evaluate(()=>RozeStandalone.snapshot());
   assert.equal(snapshot.failed,0);
   assert.equal(snapshot.currentId,null);
+  assert.deepEqual(await orderOf(),orderBefore);
+  assert.match(await page.locator('#userTranscript').textContent(),/りんごを3個/);
   assert.ok(snapshot.chats.some(row=>row.role==='user'&&row.text.includes('りんごを3個')));
   assert.ok(snapshot.chats.some(row=>row.role==='assistant'&&row.text.includes('3個ですね')));
   assert.ok(snapshot.mouthSeen.includes('a'));
   assert.equal(await page.locator('#mouth').isHidden(),true);
+  // ロゼの波形は再生済みの音だけ。0.2 秒の WAV が 180 本を埋めない。
+  assert.equal(snapshot.wave.bins,180);
+  assert.ok(Math.abs(snapshot.wave.seconds-3.84)<1e-9);
+  assert.ok(snapshot.wave.assistantNonZero>0,JSON.stringify(snapshot.wave));
+  assert.ok(snapshot.wave.assistantNonZero<30,JSON.stringify(snapshot.wave));
+  assert.equal(await page.locator('#userDuration').textContent(),'直近 3.8 秒');
+  assert.equal(await page.locator('#assistantDuration').textContent(),'直近 3.8 秒');
 
   // テキスト入力も同じ会話・TTS・口パク経路へ進む。
   await page.locator('#textInput').fill('テキストでも話しかけます。');

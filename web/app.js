@@ -38,13 +38,11 @@
     generation: 0,
     current: null,
     audioContext: null,
-    chats: new Map(),
+    chats: new RozeChat.ChatLog(),
     transcripts: { user: null, assistant: null },
-    userPeaks: Array(180).fill(0),
-    assistantPeaks: Array(180).fill(0),
-    userAudioSeconds: 0,
-    assistantAudioSeconds: 0,
-    assistantProgress: 0,
+    userWave: new RozeWave.RollingWave(),
+    assistantWave: new RozeWave.RollingWave(),
+    waveLast: null,
     engineConnected: false,
     mouth: 'closed',
     mouthSeen: [],
@@ -67,14 +65,8 @@
     return new Date(timestamp).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' });
   }
 
-  function formatDuration(seconds) {
-    const safe = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
-    const minutes = Math.floor(safe / 60);
-    const rest = Math.floor(safe % 60);
-    return `${minutes}:${String(rest).padStart(2, '0')}`;
-  }
-
-  function drawWave(role, progress = 1) {
+  // 上下とも「右端が今」で、同じ 1 本＝同じ秒数。未再生の山は描かない。
+  function drawWave(role) {
     const canvas = canvases[role];
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) return;
@@ -87,7 +79,7 @@
     }
     const context = canvas.getContext('2d');
     context.clearRect(0, 0, width, height);
-    const peaks = role === 'user' ? state.userPeaks : state.assistantPeaks;
+    const peaks = role === 'user' ? state.userWave.peaks : state.assistantWave.peaks;
     const color = role === 'user' ? '32, 216, 237' : '240, 211, 79';
     const center = height / 2;
     const step = width / Math.max(1, peaks.length);
@@ -100,8 +92,7 @@
     for (let index = 0; index < peaks.length; index++) {
       const amplitude = Math.max(0.008, Math.min(1, peaks[index])) * height * 0.43;
       const x = (index + 0.5) * step;
-      const active = index / peaks.length <= progress;
-      context.strokeStyle = `rgba(${color}, ${active ? 0.9 : 0.2})`;
+      context.strokeStyle = `rgba(${color}, .9)`;
       context.lineWidth = Math.max(1, step * 0.42);
       context.beginPath();
       context.moveTo(x, center - amplitude);
@@ -114,51 +105,59 @@
     for (const role of ['user', 'assistant']) {
       const transcript = state.transcripts[role];
       const prefix = role === 'user' ? 'user' : 'assistant';
-      document.getElementById(`${prefix}Transcript`).textContent = transcript?.text || (
-        role === 'user' ? 'マイクまたはテキストで話しかけてください' : 'ロゼの返答がここに表示されます');
+      document.getElementById(`${prefix}Transcript`).textContent = transcript
+        ? RozeChat.displayText(transcript)
+        : (role === 'user'
+          ? 'マイクまたはテキストで話しかけてください'
+          : 'ロゼの返答がここに表示されます');
       document.getElementById(`${prefix}TranscriptTime`).textContent = formatTime(transcript?.at);
     }
-    const userDuration = formatDuration(state.userAudioSeconds);
-    document.getElementById('userDuration').textContent = `${userDuration} / ${userDuration}`;
-    const assistantTotal = formatDuration(state.assistantAudioSeconds);
-    const assistantCurrent = formatDuration(state.assistantAudioSeconds * state.assistantProgress);
-    document.getElementById('assistantDuration').textContent = `${assistantCurrent} / ${assistantTotal}`;
+    // 文節ごとの現在/総尺はやめ、上下で同じ「表示窓の秒数」を出す。
+    const windowText = RozeWave.windowText();
+    document.getElementById('userDuration').textContent = windowText;
+    document.getElementById('assistantDuration').textContent = windowText;
     drawWave('user');
-    drawWave('assistant', state.assistantProgress);
-  }
-
-  function audioPeaks(channels, count = 180) {
-    const length = channels[0]?.length || 0;
-    if (!length) return Array(count).fill(0);
-    const peaks = [];
-    for (let bin = 0; bin < count; bin++) {
-      const start = Math.floor(bin * length / count);
-      const end = Math.max(start + 1, Math.floor((bin + 1) * length / count));
-      let peak = 0;
-      for (let index = start; index < end && index < length; index++) {
-        let sample = 0;
-        for (const channel of channels) sample += Math.abs(channel[index]) / channels.length;
-        peak = Math.max(peak, sample);
-      }
-      peaks.push(Math.min(1, Math.sqrt(peak) * 1.35));
-    }
-    return peaks;
+    drawWave('assistant');
   }
 
   function pushUserAudio(data, sampleRate) {
-    const pieces = 12;
-    for (let piece = 0; piece < pieces; piece++) {
-      const start = Math.floor(piece * data.length / pieces);
-      const end = Math.max(start + 1, Math.floor((piece + 1) * data.length / pieces));
-      let peak = 0;
-      for (let index = start; index < end && index < data.length; index++) {
-        peak = Math.max(peak, Math.abs(data[index]));
-      }
-      state.userPeaks.push(Math.min(1, Math.sqrt(peak) * 1.35));
-    }
-    state.userPeaks.splice(0, state.userPeaks.length - 180);
-    state.userAudioSeconds += data.length / sampleRate;
+    // 1 フレームは約 256ms。同じ時間縮尺の 12 本として右端へ足す。
+    state.userWave.append(RozeWave.framePeaks(data, sampleRate));
     renderTranscripts();
+  }
+
+  // ロゼの波形は、再生位置までの音だけを実時間で右へ足す。文節が替わっても
+  // バッファを入れ替えず、間や終了後は無音（平ら）が右から流れて古い山が左へ抜ける。
+  function advanceAssistantWave(now) {
+    const ticket = state.current;
+    const span = Math.min(0.5, Math.max(0, now - (state.waveLast ?? now)));
+    let position = null;
+    if (ticket?.channels && state.playing) position = now - ticket.startedAt;
+    const from = position === null ? null : position - span;
+    state.assistantWave.advance(span, (offset) => {
+      if (from === null) return 0;
+      const start = from + offset;
+      const end = start + RozeWave.BIN_SECONDS;
+      if (end <= 0 || start >= ticket.duration) return 0;
+      return RozeWave.rangePeak(ticket.channels, ticket.sampleRate,
+        Math.max(0, start), Math.min(ticket.duration, end));
+    });
+  }
+
+  function waveTick() {
+    requestAnimationFrame(waveTick);
+    const context = state.audioContext;
+    if (!context) return;
+    const now = context.currentTime;
+    if (state.waveLast === null || !RozeWave.shouldScroll(mic.running, state.playing)) {
+      // 止まっている間は時計だけ合わせ、再開時に大きな飛びを作らない。
+      state.waveLast = now;
+      return;
+    }
+    if (now <= state.waveLast) return;
+    advanceAssistantWave(now);
+    state.waveLast = now;
+    drawWave('assistant');
   }
 
   function setMouth(shape) {
@@ -171,27 +170,12 @@
     vowelLabel.textContent = state.playing ? `口：${vowelNames[mouth]}` : '待機';
   }
 
-  function chatKey(message) {
-    return message.role === 'assistant'
-      ? `assistant:${message.turn}:${message.reply}`
-      : `user:${message.turn}:${message.reply}:${message.kind}`;
-  }
-
   function addChat(message) {
-    const text = String(message.text || '').replace(/\[[a-z_]{1,20}\]/g, '').trim();
-    if (!text || !['user', 'assistant'].includes(message.role)) return;
-    const key = chatKey(message);
-    const previous = state.chats.get(key);
-    let stored;
-    if (previous && message.role === 'assistant') {
-      previous.text += text;
-      stored = previous;
-    } else {
-      stored = { ...message, text, at: Date.now() };
-      state.chats.set(key, stored);
-    }
-    state.transcripts[message.role] = stored;
-    if (message.role === 'assistant') state.assistantProgress = 0;
+    const stored = state.chats.apply(message);
+    if (!stored) return;
+    // 遅れて届いた古い文字起こしで、左下の最新表示を巻き戻さない。
+    state.transcripts.user = state.chats.latest('user');
+    state.transcripts.assistant = state.chats.latest('assistant');
     renderChat();
     renderTranscripts();
   }
@@ -213,10 +197,8 @@
   }
 
   function renderChat() {
-    const messages = [...state.chats.values()].sort((a, b) => (
-      a.turn - b.turn || a.reply - b.reply ||
-      (a.role === b.role ? 0 : a.role === 'user' ? -1 : 1)
-    ));
+    // 並びはターン・返答の番号で決める。行の更新では位置が変わらない。
+    const messages = state.chats.all();
     chatElement.replaceChildren();
     for (const message of messages) {
       const row = document.createElement('article');
@@ -234,7 +216,7 @@
       time.textContent = formatTime(message.at);
       const bubble = document.createElement('div');
       bubble.className = 'bubble';
-      bubble.textContent = message.text;
+      bubble.textContent = RozeChat.displayText(message);
       meta.append(role, time);
       content.append(meta, bubble);
       row.append(avatar(message.role), content);
@@ -246,11 +228,8 @@
   function clearChat() {
     state.chats.clear();
     state.transcripts = { user: null, assistant: null };
-    state.userPeaks = Array(180).fill(0);
-    state.assistantPeaks = Array(180).fill(0);
-    state.userAudioSeconds = 0;
-    state.assistantAudioSeconds = 0;
-    state.assistantProgress = 0;
+    state.userWave.reset();
+    state.assistantWave.reset();
     renderChat();
     renderTranscripts();
   }
@@ -277,11 +256,7 @@
   function animate(ticket) {
     if (state.current !== ticket || !state.playing) return;
     const position = state.audioContext.currentTime - ticket.startedAt;
-    state.assistantProgress = Math.min(1, position / Math.max(0.001, ticket.duration));
     setMouth(RozeLipsync.shapeAt(ticket.shapes, position));
-    drawWave('assistant', state.assistantProgress);
-    const current = formatDuration(position);
-    document.getElementById('assistantDuration').textContent = `${current} / ${formatDuration(ticket.duration)}`;
     ticket.animation = requestAnimationFrame(() => animate(ticket));
   }
 
@@ -296,8 +271,6 @@
     setMouth('closed');
     if (kind === 'ended') {
       state.completed++;
-      state.assistantProgress = 1;
-      drawWave('assistant', 1);
     } else {
       state.failed++;
       setNotice(error?.message || '音声を再生できませんでした', true);
@@ -335,9 +308,9 @@
       if (state.current !== ticket || ticket.generation !== state.generation) return;
       const channels = Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i));
       const track = RozeLipsync.mouthTrack(channels, buffer.sampleRate);
-      state.assistantPeaks = audioPeaks(channels);
-      state.assistantAudioSeconds = buffer.duration;
-      state.assistantProgress = 0;
+      // 波形は再生位置ぶんだけを後から足すので、音源そのものを持っておく。
+      ticket.channels = channels;
+      ticket.sampleRate = buffer.sampleRate;
       ticket.duration = buffer.duration;
       ticket.shapes = track.shapes;
       ticket.source = context.createBufferSource();
@@ -424,8 +397,9 @@
       micButton.textContent = labels[value] || 'マイク';
       micButton.classList.toggle('on', value === 'on' || value === 'linked');
       if (value === 'on') {
-        state.userPeaks = Array(180).fill(0);
-        state.userAudioSeconds = 0;
+        state.userWave.reset();
+        state.assistantWave.reset();
+        state.waveLast = state.audioContext ? state.audioContext.currentTime : null;
       }
       updatePresence();
     },
@@ -471,8 +445,7 @@
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.detail || `送信に失敗しました (${response.status})`);
       textInput.value = '';
-      state.userPeaks = Array(180).fill(0);
-      state.userAudioSeconds = 0;
+      state.userWave.reset();
       renderTranscripts();
       setNotice('テキストを送信しました。');
     } catch (error) {
@@ -501,10 +474,18 @@
         mouthSeen: [...new Set(state.mouthSeen)],
         completed: state.completed,
         failed: state.failed,
-        chats: [...state.chats.values()],
+        chats: state.chats.all(),
         transcripts: state.transcripts,
         micRunning: mic.running,
         engineConnected: state.engineConnected,
+        wave: {
+          bins: RozeWave.BINS,
+          binMs: RozeWave.BIN_SECONDS * 1000,
+          seconds: RozeWave.windowSeconds(),
+          userNonZero: state.userWave.nonzero(),
+          assistantNonZero: state.assistantWave.nonzero(),
+          windowText: RozeWave.windowText(),
+        },
       };
     },
   };
@@ -513,4 +494,5 @@
   refreshStatus();
   renderTranscripts();
   setInterval(refreshStatus, 2000);
+  requestAnimationFrame(waveTick);
 })();
