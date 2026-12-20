@@ -1,0 +1,821 @@
+diff --git a/inference/Cargo.lock b/inference/Cargo.lock
+index 0e8ac0f..b68864c 100644
+--- a/inference/Cargo.lock
++++ b/inference/Cargo.lock
+@@ -2304,13 +2304,18 @@ version = "0.1.0"
+ dependencies = [
+  "axum",
+  "futures-util",
++ "magnitude-chat",
+  "magnitude-engine",
+  "magnitude-executor",
++ "magnitude-family-contracts",
++ "magnitude-generation",
++ "magnitude-scheduler",
+  "magnitude-serving",
+  "magnitude-state",
+  "seismic",
+  "seismic-threads",
+  "seismic-threads-tokio",
++ "serde",
+  "serde_json",
+  "tokio",
+ ]
+diff --git a/inference/engine/cli/Cargo.toml b/inference/engine/cli/Cargo.toml
+index dd86c42..59f565d 100644
+--- a/inference/engine/cli/Cargo.toml
++++ b/inference/engine/cli/Cargo.toml
+@@ -14,12 +14,17 @@ path = "src/main.rs"
+ axum = "0.8.9"
+ futures-util.workspace = true
+ magnitude-engine = { path = ".." }
++magnitude-chat = { path = "../chat" }
+ magnitude-executor = { path = "../executor" }
++magnitude-family-contracts = { path = "../families/contracts" }
++magnitude-generation = { path = "../generation" }
++magnitude-scheduler = { path = "../scheduler" }
+ magnitude-serving = { path = "../serving" }
+ magnitude-state = { path = "../state" }
+ seismic.workspace = true
+ seismic-threads.workspace = true
+ seismic-threads-tokio.workspace = true
++serde.workspace = true
+ serde_json.workspace = true
+ tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
+ 
+diff --git a/inference/engine/cli/src/main.rs b/inference/engine/cli/src/main.rs
+index 0d68f46..3c92f29 100644
+--- a/inference/engine/cli/src/main.rs
++++ b/inference/engine/cli/src/main.rs
+@@ -13,6 +13,11 @@ use axum::routing::{get, post};
+ use futures_util::future::BoxFuture;
+ use magnitude_engine::chat::SessionLimits;
+ use magnitude_engine::composition::{EngineConfiguration, start_in_process};
++use magnitude_engine::generation::{
++    DetailedUsage, FinishReason, MethodChoice, Options as GenerationOptions, Sampling, Shaping,
++    TokenId,
++};
++use magnitude_engine::host::HostArtifacts;
+ use magnitude_engine::invocation::SingleEngine;
+ use magnitude_engine::options::{
+     DraftPolicy, ExecutionManifest, ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection,
+@@ -20,17 +25,22 @@ use magnitude_engine::options::{
+ };
+ use magnitude_engine::telemetry::{DEFAULT_TRACES_ENDPOINT, Telemetry, log_to_stderr};
+ use magnitude_engine::worker::transport::worker_process_transport;
+-use magnitude_engine::worker::{EngineClient, WorkerExit, serve_worker};
++use magnitude_engine::worker::{
++    EngineClient, RequestEvent, RequestOptions, WorkerExit, serve_worker,
++};
+ use magnitude_executor::platform::{DeviceRequest, ReleaseRate};
+ use magnitude_executor::{ExecutionPath, WeightBound, TuningSettings};
++use magnitude_family_contracts::HostFeatureRows;
++use magnitude_scheduler::prefix_cache::PrefixRetention;
+ use magnitude_serving::engine::{EngineHost, EngineInvocation};
+ use magnitude_serving::{
+     BoundInvocation, HostChat, LoadProgress, ModelInvocation, ModelLookup, ModelUnavailable,
+     ServedModels, Serving, ServingError,
+ };
+ use magnitude_state::KvCodec;
++use serde::Deserialize;
+ use serde_json::json;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+@@ -297,6 +307,7 @@ struct Identity {
+     /// What the load decodes with (`drafting`).
+     drafting: serde_json::Value,
+     engine: EngineClient,
++    spike: Arc<Spike>,
+ }
+ 
+ /// What a load decodes with, as its resolved policy states it
+@@ -350,6 +361,234 @@ async fn memory(State(identity): State<Identity>) -> Response {
+     }
+ }
+ 
++/// S14 spike surface: one prompt whose audio spans carry conditioning rows the
++/// host computed, generated through the same worker admission a chat request
++/// uses. Spike-only; a fork product replaces it with an `input_audio` part and
++/// an in-engine audio encoder.
++struct Spike {
++    host: Arc<HostArtifacts>,
++    engine: EngineClient,
++    context_tokens: usize,
++    vocabulary: usize,
++    /// The model's audio row token (`<|audio|>`), the placeholder a span expands.
++    audio_token: TokenId,
++    method: MethodChoice,
++}
++
++#[derive(Deserialize)]
++struct SpikeAudio {
++    rows: usize,
++    /// A raw little-endian F32 file of `rows × hidden` values.
++    file: String,
++}
++
++#[derive(Deserialize)]
++struct SpikeBody {
++    /// The prompt, with one `<|audio|>` placeholder per audio entry, in order.
++    prompt: String,
++    #[serde(default)]
++    audio: Vec<SpikeAudio>,
++    #[serde(default)]
++    max_tokens: Option<usize>,
++    #[serde(default)]
++    temperature: Option<f32>,
++    #[serde(default)]
++    seed: Option<u64>,
++    /// Keep the prompt prefix cached across requests (the default), so a tick
++    /// that appends audio rows prefills only its own rows.
++    #[serde(default)]
++    cache: Option<bool>,
++}
++
++fn spike_error(message: String) -> Response {
++    (
++        StatusCode::BAD_REQUEST,
++        Json(json!({"error": {"message": message, "type": "invalid_request"}})),
++    )
++        .into_response()
++}
++
++/// Expand each `<|audio|>` placeholder into its span's rows and load the row
++/// payloads, in prompt order.
++fn spike_input(
++    spike: &Spike,
++    body: &SpikeBody,
++) -> Result<(Vec<TokenId>, Vec<(std::ops::Range<usize>, HostFeatureRows)>), String> {
++    let encoded = spike
++        .host
++        .shared_tokenizer()
++        .encode_sequence(&body.prompt)
++        .map_err(|error| format!("prompt tokenization: {error}"))?;
++    let mut tokens: Vec<TokenId> = Vec::with_capacity(encoded.tokens.len());
++    let mut spans = Vec::with_capacity(body.audio.len());
++    let mut audio = body.audio.iter();
++    for token in &encoded.tokens {
++        if token != &spike.audio_token {
++            tokens.push(*token);
++            continue;
++        }
++        let entry = audio
++            .next()
++            .ok_or("a prompt `<|audio|>` placeholder has no audio entry")?;
++        let bytes = std::fs::read(Path::new(&entry.file))
++            .map_err(|error| format!("reading {}: {error}", entry.file))?;
++        let rows = HostFeatureRows::new(entry.rows, bytes)
++            .map_err(|error| format!("audio rows for {}: {error}", entry.file))?;
++        let start = tokens.len();
++        tokens.extend(std::iter::repeat_n(spike.audio_token, entry.rows));
++        spans.push((start..tokens.len(), rows));
++    }
++    if audio.next().is_some() {
++        return Err("an audio entry has no `<|audio|>` placeholder in the prompt".into());
++    }
++    Ok((tokens, spans))
++}
++
++async fn spike_audio(State(identity): State<Identity>, body: String) -> Response {
++    let spike = Arc::clone(&identity.spike);
++    let body: SpikeBody = match serde_json::from_str(&body) {
++        Ok(body) => body,
++        Err(error) => return spike_error(format!("request body: {error}")),
++    };
++    let (tokens, conditioned) = match spike_input(&spike, &body) {
++        Ok(input) => input,
++        Err(error) => return spike_error(error),
++    };
++    let prompt_tokens = tokens.len();
++    let input = match spike.host.prepare_conditioned_input(tokens, conditioned) {
++        Ok(input) => input,
++        Err(error) => return spike_error(error.to_string()),
++    };
++    let temperature = body.temperature.unwrap_or(0.0);
++    let options = GenerationOptions {
++        max_tokens: body.max_tokens.unwrap_or(32).min(identity.context_tokens as usize),
++        output_capacity: 64,
++        context_limit: identity.context_tokens as usize,
++        vocabulary: identity.vocabulary as usize,
++        stop_tokens: spike.host.shared_tokenizer().stop_tokens().clone(),
++        suppressed_tokens: spike.host.shared_tokenizer().suppressed_tokens().clone(),
++        sampling: if temperature == 0.0 {
++            Sampling::Greedy
++        } else {
++            Sampling::Categorical
++        },
++        shaping: Shaping {
++            temperature,
++            ..Shaping::default()
++        },
++        seed: body.seed.unwrap_or(42),
++        forced_quantum: 0,
++        method: spike.method,
++        end_of_generation: magnitude_generation::EndOfGeneration::Stop,
++        reasoning_budget: None,
++    };
++    // A later request that appends audio rows shares this prompt; keeping a
++    // checkpoint just below its end lets it prefill only its own rows.
++    let retention = if body.cache.unwrap_or(true) {
++        PrefixRetention::Retain {
++            cache_points: (prompt_tokens > 1).then(|| vec![prompt_tokens - 1]).unwrap_or_default(),
++            user_branch: None,
++            partition: Some("s14-spike".into()),
++        }
++    } else {
++        PrefixRetention::Transient
++    };
++    let started = Instant::now();
++    let mut request = match spike
++        .engine
++        .admit(RequestOptions {
++            input,
++            options,
++            constraint: None,
++            retention,
++            output_capacity: 64,
++        })
++        .await
++    {
++        Ok(request) => request,
++        Err(error) => {
++            return (
++                StatusCode::SERVICE_UNAVAILABLE,
++                Json(json!({"error": {"message": error.to_string(), "type": "server_error"}})),
++            )
++                .into_response();
++        }
++    };
++    let mut generated = Vec::new();
++    let mut first_token_ms = None;
++    let mut text = String::new();
++    let mut finish = None;
++    let mut usage = None;
++    let mut timing_ns = None;
++    while let Some(event) = request.receive().await {
++        match event {
++            RequestEvent::Output(tokens) => {
++                for token in tokens {
++                    if first_token_ms.is_none() {
++                        first_token_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
++                    }
++                    generated.push(token.token);
++                    if let Ok(piece) = spike.host.shared_tokenizer().piece(token.token, false) {
++                        text.push_str(&String::from_utf8_lossy(piece));
++                    }
++                }
++            }
++            RequestEvent::Completed {
++                finish: stop,
++                usage: counted,
++                timings,
++                ..
++            } => {
++                finish = Some(stop);
++                usage = Some(counted);
++                timing_ns = Some((timings.prompt_ns, timings.predicted_ns));
++            }
++            RequestEvent::Failed(error) => {
++                return (
++                    StatusCode::SERVICE_UNAVAILABLE,
++                    Json(json!({"error": {"message": error.to_string(), "type": "server_error"}})),
++                )
++                    .into_response();
++            }
++        }
++    }
++    let DetailedUsage {
++        prompt_tokens: counted_prompt,
++        completion_tokens,
++        cached_tokens,
++        draft_n,
++        draft_n_accepted,
++    } = usage.unwrap_or(DetailedUsage {
++        prompt_tokens,
++        completion_tokens: 0,
++        cached_tokens: 0,
++        draft_n: 0,
++        draft_n_accepted: 0,
++    });
++    let finish = finish.map_or("unknown", |finish: FinishReason| match finish {
++        FinishReason::Stop => "stop",
++        FinishReason::Length => "length",
++        FinishReason::Context => "context",
++        FinishReason::Cancelled => "cancelled",
++        FinishReason::Failed => "failed",
++    });
++    Json(json!({
++        "text": text,
++        "tokens": generated.iter().map(|token| token.0).collect::<Vec<_>>(),
++        "prompt_tokens": counted_prompt,
++        "cached_tokens": cached_tokens,
++        "completion_tokens": completion_tokens,
++        "draft_n": draft_n,
++        "draft_n_accepted": draft_n_accepted,
++        "finish": finish,
++        "prefill_ms": timing_ns.map(|(prompt, _)| prompt as f64 / 1e6),
++        "decode_ms": timing_ns.map(|(_, predicted)| predicted as f64 / 1e6),
++        "first_token_ms": first_token_ms,
++        "wall_ms": started.elapsed().as_secs_f64() * 1000.0,
++    }))
++    .into_response()
++}
++
+ /// The argument this executable runs the engine's worker under: what it
+ /// starts itself as for a model's Prepare.
+ const WORKER_ARGUMENT: &str = "--worker";
+@@ -458,12 +697,34 @@ fn run() -> Result<(), String> {
+     );
+     let backend = ready.ready_info().backend;
+     let (host, engine, _) = ready.into_parts();
++    let audio_token = host
++        .shared_tokenizer()
++        .encode("<|audio|>", magnitude_chat::SpecialTokens::Recognize)
++        .map_err(|error| format!("resolving the audio row token: {error}"))?;
++    let audio_token = match audio_token.as_slice() {
++        [token] => *token,
++        other => {
++            return Err(format!(
++                "`<|audio|>` is not one token of this artifact ({} tokens)",
++                other.len()
++            ));
++        }
++    };
++    let spike = Arc::new(Spike {
++        host: Arc::clone(&host),
++        engine: engine.clone(),
++        context_tokens: context_tokens as usize,
++        vocabulary: vocabulary as usize,
++        audio_token,
++        method: MethodChoice::Plain,
++    });
+     let identity = Identity {
+         model: options.served_model.clone(),
+         context_tokens,
+         vocabulary,
+         drafting,
+         engine: engine.clone(),
++        spike,
+     };
+     let serving = Serving::new(Arc::new(Standalone {
+         engine: SingleEngine::new(options.served_model.clone(), host, engine),
+@@ -476,6 +737,7 @@ fn run() -> Result<(), String> {
+         .route("/health", get(health))
+         .route("/v1/models", get(models))
+         .route("/v1/memory", get(memory))
++        .route("/v1/spike/audio", post(spike_audio))
+         .with_state(identity)
+         .merge(
+             Router::new()
+diff --git a/inference/engine/executor/src/domain/input.rs b/inference/engine/executor/src/domain/input.rs
+index 717d47d..f51d301 100644
+--- a/inference/engine/executor/src/domain/input.rs
++++ b/inference/engine/executor/src/domain/input.rs
+@@ -280,7 +280,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
+             .iter()
+             .filter(|span| span.start < end && position < span.end)
+         {
+-            if !entry.images.contains_key(&span.identity) {
++            if !entry.images.contains_key(&span.identity)
++                && !entry.input.host_features().contains_key(&span.identity)
++            {
+                 return Err("prepared input image is absent".into());
+             }
+             let features = resident
+diff --git a/inference/engine/executor/src/domain/ownership.rs b/inference/engine/executor/src/domain/ownership.rs
+index 4625bfc..59f945d 100644
+--- a/inference/engine/executor/src/domain/ownership.rs
++++ b/inference/engine/executor/src/domain/ownership.rs
+@@ -175,7 +175,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
+         let tokens = from.map_or_else(Default::default, |(state, pos)| {
+             input::TokenHistory::starting(&state.tokens[..pos])
+         });
+-        let (image_features, encodes) = {
++        let (mut image_features, encodes) = {
+             let entry = self.requests.get(&request).expect("request checked above");
+             let mut image_features = BTreeMap::new();
+             let mut encodes = Vec::new();
+@@ -226,6 +226,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
+             });
+             return Err(error);
+         }
++        // Spans whose conditioning rows the host already computed (S14: audio
++        // soft tokens) need no device encoder: their rows are published as
++        // features here, so later steps slice them like encoded images.
++        self.publish_host_features(request)?;
+         self.activate_components();
+         if encodes.is_empty() {
+             self.idle_optional();
+@@ -233,6 +237,60 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
+         Ok(encodes)
+     }
+ 
++    /// Publish every host-computed conditioning span of `request` as features
++    /// its resident state slices, once at open. A span the host already
++    /// encoded (S14: audio soft tokens) needs no device encoder.
++    fn publish_host_features(&mut self, request: RequestId) -> Result<(), DomainError> {
++        let rows = {
++            let entry = self
++                .requests
++                .get(&request)
++                .expect("request checked above");
++            entry.input.host_features().clone()
++        };
++        if rows.is_empty() {
++            return Ok(());
++        }
++        let hidden = self.definition.decoder.hidden;
++        let changes = self.resources.ledgers().changes().clone();
++        let published = changes.change(|keeping| {
++            let mut published = BTreeMap::new();
++            let claiming = keeping.claims();
++            for (identity, rows) in &rows {
++                let extents = [rows.rows() as u64, hidden];
++                let bytes = extents[0].saturating_mul(hidden).saturating_mul(4);
++                let mut held = self.claim_growth(
++                    &claiming,
++                    crate::memory::ledger::CommittedKind::Component,
++                    crate::memory::ClaimDemand {
++                        device: bytes,
++                        ..Default::default()
++                    },
++                )?;
++                let device = self.domain.device();
++                let tensor = held
++                    .allocate(device, |charges| {
++                        Tensor::from_host(charges, seismic::Element::f32(), &extents, rows.bytes())
++                    })
++                    .map_err(|error| DomainError::Input(error.to_string()))?;
++                let features = self
++                    .domain
++                    .publish_features(tensor, held.into_claims())
++                    .map_err(|error| DomainError::Input(error.to_string()))?;
++                published.insert(identity.clone(), features);
++            }
++            Ok::<_, DomainError>(published)
++        })?;
++        self.requests
++            .get_mut(&request)
++            .expect("request checked above")
++            .resident_mut()
++            .expect("a just-opened request is resident")
++            .image_features
++            .extend(published);
++        Ok(())
++    }
++
+     /// A test's open of `request` about to write the load's served context:
+     /// its whole context reserved ([`Self::open_state`]); refused as invariant while a
+     /// chain is under way, which a test opens beside only to see deferred.
+diff --git a/inference/engine/families/contracts/src/inputs.rs b/inference/engine/families/contracts/src/inputs.rs
+index 0af0dab..e8ec636 100644
+--- a/inference/engine/families/contracts/src/inputs.rs
++++ b/inference/engine/families/contracts/src/inputs.rs
+@@ -258,6 +258,11 @@ impl PreparedVisionInput {
+ /// distinct image once, keyed by the content identity its spans name. An
+ /// image placed repeatedly (within one message or across turns) is one
+ /// entry, encoded once.
++///
++/// A span may instead name `host_features`: rows already in the decoder's
++/// width that a host-side encoder computed (S14 spike: audio soft tokens).
++/// The executor overlays them exactly as it overlays encoded images, so such a
++/// span needs no device-side encoder program.
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct PreparedModelInput {
+     tokens: Vec<TokenId>,
+@@ -266,6 +271,55 @@ pub struct PreparedModelInput {
+     continuation: usize,
+     source_boundaries: Vec<usize>,
+     vision: BTreeMap<String, PreparedVisionInput>,
++    #[serde(default)]
++    host_features: BTreeMap<String, HostFeatureRows>,
++}
++
++/// Host-staged conditioning rows already in the decoder's width and dtype
++/// (F32, little-endian, row-major), one row per span position.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(try_from = "RawHostFeatureRows")]
++pub struct HostFeatureRows {
++    rows: usize,
++    bytes: Vec<u8>,
++}
++
++#[derive(Deserialize)]
++struct RawHostFeatureRows {
++    rows: usize,
++    bytes: Vec<u8>,
++}
++
++impl TryFrom<RawHostFeatureRows> for HostFeatureRows {
++    type Error = String;
++    fn try_from(raw: RawHostFeatureRows) -> Result<Self, String> {
++        Self::new(raw.rows, raw.bytes).map_err(|error| error.to_string())
++    }
++}
++
++impl HostFeatureRows {
++    /// `rows` F32 rows; the payload must be a whole number of finite F32
++    /// values. The row width is the decoder's and is checked with the span.
++    pub fn new(rows: usize, bytes: Vec<u8>) -> Result<Self, InputPreparationError> {
++        if rows == 0 || !bytes.len().is_multiple_of(4) {
++            return Err(InputPreparationError::InputAlignment);
++        }
++        if bytes
++            .chunks_exact(4)
++            .any(|chunk| !f32::from_le_bytes(chunk.try_into().expect("f32 chunk")).is_finite())
++        {
++            return Err(InputPreparationError::InputAlignment);
++        }
++        Ok(Self { rows, bytes })
++    }
++
++    pub fn rows(&self) -> usize {
++        self.rows
++    }
++
++    pub fn bytes(&self) -> &[u8] {
++        &self.bytes
++    }
+ }
+ 
+ impl PreparedModelInput {
+@@ -296,6 +350,7 @@ impl PreparedModelInput {
+             continuation,
+             source_boundaries,
+             vision: BTreeMap::new(),
++            host_features: BTreeMap::new(),
+         })
+     }
+ 
+@@ -310,6 +365,7 @@ impl PreparedModelInput {
+             continuation: 0,
+             source_boundaries: vec![0],
+             vision: BTreeMap::new(),
++            host_features: BTreeMap::new(),
+         }
+     }
+ 
+@@ -320,6 +376,30 @@ impl PreparedModelInput {
+         continuation: usize,
+         source_boundaries: Vec<usize>,
+         vision: BTreeMap<String, PreparedVisionInput>,
++    ) -> Result<Self, InputPreparationError> {
++        Self::with_host_features(
++            definition,
++            tokens,
++            coordinates,
++            continuation,
++            source_boundaries,
++            vision,
++            BTreeMap::new(),
++        )
++    }
++
++    /// The same closure with spans whose conditioning rows the host already
++    /// computed: each identity names `rows` F32 rows of the decoder's width,
++    /// and its span must be exactly that long.
++    #[allow(clippy::too_many_arguments)]
++    pub fn with_host_features(
++        definition: &ModelDefinition,
++        tokens: TokenPlan,
++        coordinates: Vec<[i32; 3]>,
++        continuation: usize,
++        source_boundaries: Vec<usize>,
++        vision: BTreeMap<String, PreparedVisionInput>,
++        host_features: BTreeMap<String, HostFeatureRows>,
+     ) -> Result<Self, InputPreparationError> {
+         let (tokens, layout, media_slots) = tokens.into_parts();
+         if !media_slots.is_empty() {
+@@ -332,6 +412,10 @@ impl PreparedModelInput {
+             return Err(InputPreparationError::TokenDomain);
+         }
+         let spans = layout.spans();
++        let row_bytes = usize::try_from(definition.decoder.hidden)
++            .ok()
++            .and_then(|hidden| hidden.checked_mul(4))
++            .ok_or(InputPreparationError::InputAlignment)?;
+         if coordinates.len() != tokens.len()
+             || continuation > i32::MAX as usize
+             || coordinates
+@@ -342,17 +426,38 @@ impl PreparedModelInput {
+             || source_boundaries
+                 .windows(2)
+                 .any(|pair| pair[0] > pair[1])
+-            || spans.iter().any(|span| !vision.contains_key(&span.identity))
++            || spans.iter().any(|span| {
++                !vision.contains_key(&span.identity)
++                    && !host_features.contains_key(&span.identity)
++            })
+             || vision
+                 .keys()
+                 .any(|identity| !spans.iter().any(|span| span.identity == *identity))
++            || host_features
++                .keys()
++                .any(|identity| !spans.iter().any(|span| span.identity == *identity))
++            || host_features.iter().any(|(identity, features)| {
++                let span = spans
++                    .iter()
++                    .find(|span| span.identity == *identity)
++                    .expect("host feature identities name spans");
++                span.end - span.start != features.rows()
++                    || features
++                        .rows()
++                        .checked_mul(row_bytes)
++                        .is_none_or(|expected| expected != features.bytes().len())
++            })
+         {
+             return Err(InputPreparationError::InputAlignment);
+         }
+         if let Some(description) = &definition.vision {
+-            if spans.iter().any(|span| {
++            if vision.iter().any(|(identity, image)| {
++                let span = spans
++                    .iter()
++                    .find(|span| span.identity == *identity)
++                    .expect("vision identities name spans");
+                 description
+-                    .output_rows(vision[&span.identity].grid())
++                    .output_rows(image.grid())
+                     .map(|rows| rows != span.end - span.start)
+                     .unwrap_or(true)
+             }) {
+@@ -368,6 +473,7 @@ impl PreparedModelInput {
+             continuation,
+             source_boundaries,
+             vision,
++            host_features,
+         })
+     }
+ 
+@@ -399,6 +505,12 @@ impl PreparedModelInput {
+         &self.vision
+     }
+ 
++    /// The distinct host-computed conditioning rows, keyed by the identity
++    /// their spans name.
++    pub fn host_features(&self) -> &BTreeMap<String, HostFeatureRows> {
++        &self.host_features
++    }
++
+     /// The prepared row index at source prompt token boundary `position`,
+     /// recorded directly by the expanding [`ModelInputAdapter`].
+     pub fn prompt_position_row(&self, position: usize) -> Option<usize> {
+@@ -436,13 +548,14 @@ impl PreparedModelInput {
+                 Ok((identity, image))
+             })
+             .collect::<Result<_, InputPreparationError>>()?;
+-        Self::new(
++        Self::with_host_features(
+             definition,
+             TokenPlan::new(self.tokens, self.layout)?,
+             self.coordinates,
+             self.continuation,
+             self.source_boundaries,
+             vision,
++            self.host_features,
+         )
+     }
+ 
+diff --git a/inference/engine/families/contracts/src/lib.rs b/inference/engine/families/contracts/src/lib.rs
+index 3df8b43..4f5e517 100644
+--- a/inference/engine/families/contracts/src/lib.rs
++++ b/inference/engine/families/contracts/src/lib.rs
+@@ -54,8 +54,8 @@ pub use images::{
+     image_crop_identity, image_crops, patch_raster_controls,
+ };
+ pub use inputs::{
+-    InputPreparationError, ModelInputAdapter, PreparedModelInput, PreparedVisionInput, TokenPlan,
+-    VisionPositionBlend, VisionSpatialControls,
++    HostFeatureRows, InputPreparationError, ModelInputAdapter, PreparedModelInput,
++    PreparedVisionInput, TokenPlan, VisionPositionBlend, VisionSpatialControls,
+ };
+ pub use vision::{
+     CellGridPadding, CellReduction, FEATURE_LAYOUT_END, FEATURE_LAYOUT_PAD,
+diff --git a/inference/engine/src/host.rs b/inference/engine/src/host.rs
+index 454806f..cbfc5a9 100644
+--- a/inference/engine/src/host.rs
++++ b/inference/engine/src/host.rs
+@@ -9,7 +9,8 @@ use crate::error::{ArtifactError, RequestError, ResolveError, UnsupportedModel,
+ use crate::families;
+ use crate::options::InputModalities;
+ use magnitude_artifacts::{
+-    ImageProcessor, InputLayout, Package, PackageIdentity, TokenId, TokenizerPayload,
++    BoundaryRule, ImageProcessor, InputLayout, InputSpan, Package, PackageIdentity, TokenId,
++    TokenizerPayload,
+     gguf::{Directory, Value},
+ };
+ use magnitude_chat::{
+@@ -19,9 +20,10 @@ use magnitude_chat::{
+ };
+ use magnitude_executor::{image_cell_limit, MAX_IMAGE_CELLS};
+ use magnitude_family_contracts::{
+-    FamilyError, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
++    FamilyError, HostFeatureRows, MarkerTokens, ModelDefinition, ModelFamily, ModelInputAdapter,
+     PreparedModelInput, TokenPlan,
+ };
++use sha2::{Digest, Sha256};
+ use std::{fmt, ops::Range, path::{Path, PathBuf}, sync::Arc};
+ 
+ /// The package's chat and input semantics: tokenizer, templates, media
+@@ -487,6 +489,78 @@ impl HostArtifacts {
+         self.prepare_with(&self.declared, tokens, media_slots, images)
+     }
+ 
++    /// A prompt whose spans carry conditioning rows the host already computed
++    /// in the decoder's width (S14 spike: audio soft tokens). Each span's rows
++    /// are exactly its extent, enter causally, and are not language history, so
++    /// a drafter that embeds prompt tokens is not used for the request.
++    pub fn prepare_conditioned_input(
++        &self,
++        tokens: Vec<TokenId>,
++        conditioned: Vec<(Range<usize>, HostFeatureRows)>,
++    ) -> Result<PreparedModelInput, RequestError> {
++        self.prepare_conditioned_with(&self.definition, tokens, conditioned)
++    }
++
++    fn prepare_conditioned_with(
++        &self,
++        definition: &ModelDefinition,
++        tokens: Vec<TokenId>,
++        conditioned: Vec<(Range<usize>, HostFeatureRows)>,
++    ) -> Result<PreparedModelInput, RequestError> {
++        let invalid = |reason: String| RequestError::InvalidRequest { reason };
++        let count = tokens.len();
++        if count > i32::MAX as usize {
++            return Err(invalid("prompt exceeds the model's position range".into()));
++        }
++        let mut spans = Vec::with_capacity(conditioned.len());
++        let mut features = std::collections::BTreeMap::new();
++        let mut previous = 0usize;
++        for (range, rows) in conditioned {
++            if range.start < previous || range.end <= range.start || range.end > count {
++                return Err(invalid(
++                    "conditioned spans must be ordered, disjoint, and inside the prompt".into(),
++                ));
++            }
++            if rows.rows() != range.end - range.start {
++                return Err(invalid(format!(
++                    "conditioned span [{}..{}) has {} rows",
++                    range.start,
++                    range.end,
++                    rows.rows()
++                )));
++            }
++            previous = range.end;
++            let mut digest = Sha256::new();
++            digest.update(rows.bytes());
++            let identity: String = digest
++                .finalize()
++                .iter()
++                .map(|byte| format!("{byte:02x}"))
++                .collect();
++            spans.push(InputSpan {
++                start: range.start,
++                end: range.end,
++                identity: identity.clone(),
++                boundaries: BoundaryRule::Causal,
++                language_history: false,
++            });
++            features.insert(identity, rows);
++        }
++        let layout = InputLayout::new(count, spans).map_err(invalid)?;
++        let coordinates = (0..count).map(|position| [position as i32; 3]).collect();
++        let source_boundaries = (0..=count).collect();
++        PreparedModelInput::with_host_features(
++            definition,
++            TokenPlan::new(tokens, layout).map_err(|error| invalid(error.to_string()))?,
++            coordinates,
++            count,
++            source_boundaries,
++            std::collections::BTreeMap::new(),
++            features,
++        )
++        .map_err(|error| invalid(error.to_string()))
++    }
++
+     fn prepare_with(
+         &self,
+         definition: &ModelDefinition,
+diff --git a/inference/engine/src/worker/execution.rs b/inference/engine/src/worker/execution.rs
+index 5739bc9..fef76e6 100644
+--- a/inference/engine/src/worker/execution.rs
++++ b/inference/engine/src/worker/execution.rs
+@@ -2727,6 +2727,15 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
+                 && span.end > seq_pos
+                 && !req.encoded_vision.contains_key(&span.identity)
+             {
++                // A span whose conditioning rows the host already computed
++                // (S14: audio soft tokens) enters as its own overlay source.
++                if let Some(features) = req.input.host_features().get(&span.identity) {
++                    req.encoded_vision.insert(
++                        span.identity.clone(),
++                        Arc::new(features.bytes().to_vec()),
++                    );
++                    continue;
++                }
+                 let Some(prepared) = req.input.vision().get(&span.identity) else {
+                     vision_err = Some(format!(
+                         "missing prepared vision input for span identity '{}'",

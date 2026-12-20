@@ -9,6 +9,11 @@ enabled = true
 engine_host = "127.0.0.1"
 engine_port = 17965
 
+# 返答を作る経路。既定は現行の transformers（Gemma + MTP）。
+# "magnitude" にすると fork した magnitude-engine（別プロセス、既定 10101）へ
+# 音声行を注入して返答を作る。手順は docs/magnitude.md を参照。
+llm = "transformers"
+
 grace_chunks = 4
 provisional_grace_chunks = 2
 partial_draft_after_s = 1.5
@@ -32,7 +37,9 @@ keep_clause_min_logprob = -0.9
 asr_model = "parakeet-tdt_ctc-0.6b-ja:q4_k"
 asr_device = "cpu"
 asr_threads = 4
-min_free_vram_gib = 20
+# engine 起動前に必要な空き VRAM。未指定なら transformers 経路は 20、
+# magnitude 経路（engine 側 6GB 程度）は 10。
+# min_free_vram_gib = 20
 
 atd_quant = "4bit"
 atd_dir = "~/env2/work/aituber-fullduplex/models/realtime1-mini-atd"
@@ -50,3 +57,19 @@ persona = """
 知的で快活、少し勝ち気なツンデレ少女。視聴者の話をよく聞いて、短く歯切れよく返します。
 わからないことは聞き返し、話を遮られたら素直に受け止めて答え直します。
 """
+
+# `[duplex] llm = "magnitude"` のときだけ使う。手順は docs/magnitude.md。
+[magnitude]
+# fork した magnitude-engine（`--port 10101`）の待受。
+base_url = "http://127.0.0.1:10101"
+# 音声塔を回す Python（torch + transformers が入っている .venv）。
+sidecar_python = "~/env2/work/aituber-fullduplex/.venv/bin/python"
+# 音声塔と chat template を読むディレクトリ（未指定なら gemma_dir）。
+model_dir = "~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it"
+device = "cuda"
+# 1 回の投げ直しで生成する token 数（文節の切れ目で止まりにくい 12）。
+round_tokens = 12
+temperature = 0.0
+seed = 42
+request_timeout = 180.0
+context_tokens = 8192

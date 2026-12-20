@@ -203,6 +203,15 @@ ffmpeg が読める音声ファイルを 16kHz mono Int16LE に変換し、壁�
 
 `--speed 2` は入力と疑似再生を 2 倍速にします。実マイク相当の判定を確認するときは既定の 1 のままにしてください。
 
+### Magnitude 経路のゲート（任意）
+
+`[duplex] llm = "magnitude"` のときは、4 シナリオ（通常応答・割り込み訂正・相づち・沈黙）を
+まとめて流せます。fork の当て方と起動順は [docs/magnitude.md](docs/magnitude.md) を見てください。
+
+```bash
+python -m tools.magnitude_gate --scenario all --dir ~/env2/work/aituber-fullduplex/waves/s1
+```
+
 ## 画像・波形・口パク
 
 元の画像は変更せず `web/assets/` へコピーしています。待機画像と全身口パク画像を同じ領域に

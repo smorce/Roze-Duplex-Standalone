@@ -2089,10 +2089,15 @@ def main():
     os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
     config_path = Path(args.config)
     root = config_path.resolve().parent
-    config = tomllib.loads(config_path.read_text(encoding='utf-8')).get('duplex', {})
+    full = tomllib.loads(config_path.read_text(encoding='utf-8'))
+    config = full.get('duplex', {})
+    magnitude_config = full.get('magnitude', {})
+    llm = str(config.get('llm', 'transformers')).strip().lower()
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    check_free_vram(float(config.get('min_free_vram_gib', 20)))
+    # Magnitude 経路は engine 側が 6GB ほどなので、必要な空きも小さくてよい。
+    default_free = 10 if llm == 'magnitude' else 20
+    check_free_vram(float(config.get('min_free_vram_gib', default_free)))
 
     host = args.host or config.get('engine_host', '127.0.0.1')
     port = args.port or int(config.get('engine_port', 17965))
@@ -2147,15 +2152,36 @@ def main():
             asr_model, device=config.get('asr_device', 'cpu'),
             threads=int(config.get('asr_threads', 4)))
 
-    session = GemmaSession(gemma_dir,
-                           max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
-                           history_turns=int(config.get('history_turns', 4)),
-                           transcriber=transcriber, on_spec_clause=on_spec_clause,
-                           summary_max_chars=int(config.get('summary_max_chars', 400)),
-                           mtp_enabled=bool(config.get('mtp_enabled', True)),
-                           mtp_assistant_dir=assistant_dir,
-                           mtp_k=int(config.get('mtp_k', 2)))
-    log.info('Gemma loaded in %.1fs', time.time() - t0)
+    sidecar = None
+    if llm == 'magnitude':
+        from magnitude_session import MagnitudeAudio, MagnitudeSession
+        sidecar = MagnitudeAudio(
+            resolve(magnitude_config.get('sidecar_python') or sys.executable),
+            str(Path(__file__).resolve().parent / 'magnitude_audio.py'),
+            resolve(magnitude_config.get('model_dir') or gemma_dir),
+            device=str(magnitude_config.get('device', args.device)))
+        session = MagnitudeSession(
+            resolve(magnitude_config.get('tokenizer_dir') or gemma_dir), sidecar,
+            base_url=str(magnitude_config.get('base_url', 'http://127.0.0.1:10101')),
+            max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
+            history_turns=int(config.get('history_turns', 4)), transcriber=transcriber,
+            summary_max_chars=int(config.get('summary_max_chars', 400)),
+            round_tokens=int(magnitude_config.get('round_tokens', 12)),
+            temperature=float(magnitude_config.get('temperature', 0.0)),
+            seed=int(magnitude_config.get('seed', 42)),
+            request_timeout=float(magnitude_config.get('request_timeout', 180.0)),
+            context_tokens=int(magnitude_config.get('context_tokens', 8192)))
+        log.info('Magnitude session ready in %.1fs (%s)', time.time() - t0, session.base_url)
+    else:
+        session = GemmaSession(gemma_dir,
+                               max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
+                               history_turns=int(config.get('history_turns', 4)),
+                               transcriber=transcriber, on_spec_clause=on_spec_clause,
+                               summary_max_chars=int(config.get('summary_max_chars', 400)),
+                               mtp_enabled=bool(config.get('mtp_enabled', True)),
+                               mtp_assistant_dir=assistant_dir,
+                               mtp_k=int(config.get('mtp_k', 2)))
+        log.info('Gemma loaded in %.1fs', time.time() - t0)
 
     engine = DuplexEngine(atd, session, synth, lambda message: server.send(message),
                           grace_chunks=int(config.get('grace_chunks', 4)),
@@ -2179,12 +2205,16 @@ def main():
     log.info('speech worker ready in %.1fs (ack %d phrases in %.1fs)',
              synth.startup_s, len(synth.ack_wavs), synth.ack_startup_s or 0.0)
 
+    torch = getattr(session, 'torch', None)
     hello = lambda: {'type': 'ready', 'speech_startup_s': synth.startup_s,
                      'ack_phrases': len(synth.ack_wavs),
-                     'vram_gb': round(session.torch.cuda.memory_allocated() / 1e9, 3),
-                     'mtp_enabled': session.mtp_enabled, 'mtp_active': session.mtp_active,
-                     'mtp_k': session.mtp_k,
-                     'mtp_fallback_reason': session.mtp_fallback_reason,
+                     'backend': 'magnitude' if llm == 'magnitude' else 'transformers',
+                     'vram_gb': (round(torch.cuda.memory_allocated() / 1e9, 3)
+                                 if torch is not None else None),
+                     'mtp_enabled': getattr(session, 'mtp_enabled', False),
+                     'mtp_active': getattr(session, 'mtp_active', False),
+                     'mtp_k': getattr(session, 'mtp_k', None),
+                     'mtp_fallback_reason': getattr(session, 'mtp_fallback_reason', None),
                      'sample_rate': SR}
     server = EngineServer(engine, hello, host, port)
     try:
@@ -2195,6 +2225,8 @@ def main():
         synth.close()
         if transcriber is not None:
             transcriber.close()
+        if sidecar is not None:
+            sidecar.close()
 
 
 if __name__ == '__main__':
