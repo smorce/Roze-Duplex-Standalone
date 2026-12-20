@@ -315,3 +315,26 @@ def test_live_correction_crops_then_appends_new_user_turn(tmp_path):
     assert len(commands[1]['audio']) == 1
     assert session._live_id == 9 and session._epoch == epoch
     assert session._live_epoch == 2 and session.generating
+
+
+# ---- 音声 sidecar のチャンクキャッシュ（S18） ----
+
+@pytest.mark.parametrize('rows_total', [12, 24, 36, 48, 60, 144, 240, 1000])
+def test_stream_start_keeps_the_model_chunk_phase(rows_total):
+    # 窓は 1 tick から 5.76s まで育ち、その後は 5.76s で滑る。窓の先頭は
+    # tick 単位（12 フレーム = 7680 サンプル）で動く。
+    for base in {0, max(0, rows_total - 144) * 640}:
+        # mel のフレーム f がチャンクフレーム f/4 に当たるので、開始は 4 の倍数。
+        # 窓の先頭より前は読めない。助走は 2 チャンク以上。
+        start_frame, mel_frame, frame_base = magnitude_audio.stream_start(rows_total, base)
+        assert mel_frame % 4 == 0
+        assert frame_base == mel_frame // 4
+        assert mel_frame * magnitude_audio.AudioTower.HOP >= base
+        if start_frame == 0:
+            assert frame_base == 0
+        else:
+            assert start_frame - frame_base >= 2
+        if rows_total <= 4 * magnitude_audio.AudioTower.CHUNK:
+            assert start_frame == 0
+        else:
+            assert start_frame == rows_total - 4 * magnitude_audio.AudioTower.CHUNK
