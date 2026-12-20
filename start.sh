@@ -94,7 +94,7 @@ import socket
 import sys
 import time
 host, port, pid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-deadline = time.monotonic() + 360
+deadline = time.monotonic() + 600
 while time.monotonic() < deadline:
     try:
         os.kill(pid, 0)
@@ -106,7 +106,7 @@ while time.monotonic() < deadline:
             raise SystemExit(0)
     except OSError:
         time.sleep(1)
-raise SystemExit('duplex engine が 360 秒以内に ready になりませんでした。')
+raise SystemExit('duplex engine が 600 秒以内に ready になりませんでした。')
 PY
 
 "$HERE/start-server.sh" --config "$CONFIG" &

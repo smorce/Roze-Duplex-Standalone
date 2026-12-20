@@ -138,12 +138,16 @@ py -3.12 -m venv .venv-server
 ### まとめて起動（WSL、既定の Magnitude 経路）
 
 ```bash
-DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ./start.sh
+DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python" \
+ROZE_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv-server/bin/python" ./start.sh
 ```
 
 これ 1 本で **Magnitude serve → duplex engine＋音声 sidecar → Web server** の順に起動し、
 各プロセスの ready を待ちます。Magnitude がすでに起動していればそれを再利用します。
 ブラウザで `http://127.0.0.1:17963` を開いてください。停止は **Ctrl+C** で、起動した全プロセスを閉じます。
+
+server の venv がリポジトリ外にある場合は `ROZE_PYTHON` も指定します。未指定なら
+`start-server.sh` はリポジトリ内の `.venv-server` を使います。
 
 Magnitude 未起動時に `start-engine.sh` を単独実行した場合は、接続先と `start-magnitude.sh` を示す
 エラーで終了します。**黙って Transformers へフォールバックしません。**

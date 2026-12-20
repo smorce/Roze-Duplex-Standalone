@@ -132,12 +132,16 @@ Transformers へ自動フォールバックしません。
 ## 4.5 全プロセスを 1 コマンドで起動する
 
 ```sh
-DUPLEX_PYTHON=~/env2/work/aituber-fullduplex/.venv/bin/python ./start.sh
+DUPLEX_PYTHON=~/env2/work/aituber-fullduplex/.venv/bin/python \
+ROZE_PYTHON=~/env2/work/aituber-fullduplex/.venv-server/bin/python ./start.sh
 ```
 
 Magnitude serve → duplex engine（音声 sidecar を子プロセス起動）→ Web server の順に ready を待ちます。
 Ctrl+C で、このスクリプトが起動したプロセスをまとめて停止します。起動済みの Magnitude は再利用し、
 その場合は終了対象に含めません。
+
+server の venv がリポジトリ外にある場合は `ROZE_PYTHON` も指定します。未指定なら
+`start-server.sh` はリポジトリ内の `.venv-server` を使います。
 
 ## 5. 確認する
 
