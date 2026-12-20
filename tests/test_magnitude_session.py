@@ -52,6 +52,7 @@ class FakeAudio:
 
 def build(tmp_path, **kwargs):
     audio = kwargs.pop('audio', FakeAudio())
+    kwargs.setdefault('live_kv', False)
     return MagnitudeSession(tmp_path, audio, tokenizer=FakeTokenizer(), **kwargs)
 
 
@@ -231,3 +232,53 @@ def test_gate_judge_accepts_kanji_numbers():
     assert not ok
     assert judge('silence', {'replies': [], 'utterances': 0, 'clears': 0})[0]
     assert not judge('backchannel', {'replies': ['x'], 'utterances': 1, 'clears': 1})[0]
+
+
+def test_live_round_filters_tokens_from_old_context_epochs(tmp_path):
+    session = build(tmp_path, max_tokens=4, live_kv=True)
+    calls = []
+
+    def fake_post(path, payload):
+        calls.append((path, payload))
+        if path.endswith('/start'):
+            return {'id': 7}
+        if path.endswith('/poll'):
+            return {'next': 2, 'done': True, 'events': [
+                {'tokens': [1, 2, 3], 'epochs': [0, 0, 1]},
+                {'completed': True, 'usage': {'completion_tokens': 2},
+                 'prompt_ns': 5_000_000, 'predicted_ns': 6_000_000, 'wall_ms': 12},
+            ]}
+        raise AssertionError(path)
+
+    session._post_path = fake_post
+    session.start_text_turn('こんにちは')
+    for _ in range(100):
+        session.generate_one()
+        if session.finished:
+            break
+        threading.Event().wait(0.005)
+    assert session.emitted == 'あい'
+    assert session._live_id == 7
+    assert session.stats()['rounds'] == 1
+
+
+def test_live_correction_crops_then_appends_new_user_turn(tmp_path):
+    session = build(tmp_path, max_tokens=8, live_kv=True)
+    session.start_text_turn('こんにちは')
+    session._live_id = 9
+    session._live_done = False
+    session._round_active = True
+    session._live_sent = 0
+    epoch = session._epoch
+    commands = []
+    session._command = commands.append
+    session.begin_correction()
+    session.append_audio(b'\x00\x01' * 7680)
+    assert commands == [{'crop': True}]
+    session.finalize_correction()
+    assert commands[0] == {'crop': True}
+    assert commands[1]['before'] == '<turn|>\n<|turn>user\n'
+    assert commands[1]['after'] == '<turn|>\n<|turn>model\n'
+    assert len(commands[1]['audio']) == 1
+    assert session._live_id == 9 and session._epoch == epoch
+    assert session._live_epoch == 2 and session.generating

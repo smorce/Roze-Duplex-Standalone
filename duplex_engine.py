@@ -2170,8 +2170,10 @@ def main():
             temperature=float(magnitude_config.get('temperature', 0.0)),
             seed=int(magnitude_config.get('seed', 42)),
             request_timeout=float(magnitude_config.get('request_timeout', 180.0)),
-            context_tokens=int(magnitude_config.get('context_tokens', 8192)))
-        log.info('Magnitude session ready in %.1fs (%s)', time.time() - t0, session.base_url)
+            context_tokens=int(magnitude_config.get('context_tokens', 8192)),
+            live_kv=bool(magnitude_config.get('live_kv', True)))
+        log.info('Magnitude session ready in %.1fs (%s, live_kv=%s)',
+                 time.time() - t0, session.base_url, session.live_kv)
     else:
         session = GemmaSession(gemma_dir,
                                max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,

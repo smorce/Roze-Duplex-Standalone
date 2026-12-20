@@ -73,3 +73,6 @@ temperature = 0.0
 seed = 42
 request_timeout = 180.0
 context_tokens = 8192
+# true: 同一生成 request の KV へ音声を追記し、訂正時は crop する。
+# false: S15 の互換経路（プレフィックスキャッシュで投げ直す）。
+live_kv = true

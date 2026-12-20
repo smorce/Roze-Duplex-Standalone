@@ -44,7 +44,7 @@ index dd86c42..59f565d 100644
  tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal"] }
  
 diff --git a/inference/engine/cli/src/main.rs b/inference/engine/cli/src/main.rs
-index 0d68f46..3c92f29 100644
+index 0d68f46..b135d22 100644
 --- a/inference/engine/cli/src/main.rs
 +++ b/inference/engine/cli/src/main.rs
 @@ -13,6 +13,11 @@ use axum::routing::{get, post};
@@ -59,7 +59,7 @@ index 0d68f46..3c92f29 100644
  use magnitude_engine::invocation::SingleEngine;
  use magnitude_engine::options::{
      DraftPolicy, ExecutionManifest, ModelMethod, ModelPolicy, PackageOptions, ProjectorSelection,
-@@ -20,17 +25,22 @@ use magnitude_engine::options::{
+@@ -20,19 +25,26 @@ use magnitude_engine::options::{
  };
  use magnitude_engine::telemetry::{DEFAULT_TRACES_ENDPOINT, Telemetry, log_to_stderr};
  use magnitude_engine::worker::transport::worker_process_transport;
@@ -80,11 +80,16 @@ index 0d68f46..3c92f29 100644
 +use serde::Deserialize;
  use serde_json::json;
 -use std::path::PathBuf;
+-use std::sync::Arc;
++use std::collections::BTreeMap;
 +use std::path::{Path, PathBuf};
- use std::sync::Arc;
++use std::sync::{Arc, Mutex};
  use std::time::{Duration, Instant};
++use tokio::sync::{mpsc, Notify};
  
-@@ -297,6 +307,7 @@ struct Identity {
+ struct Options {
+     target_shards: Vec<PathBuf>,
+@@ -297,6 +309,7 @@ struct Identity {
      /// What the load decodes with (`drafting`).
      drafting: serde_json::Value,
      engine: EngineClient,
@@ -92,7 +97,7 @@ index 0d68f46..3c92f29 100644
  }
  
  /// What a load decodes with, as its resolved policy states it
-@@ -350,6 +361,234 @@ async fn memory(State(identity): State<Identity>) -> Response {
+@@ -350,6 +363,610 @@ async fn memory(State(identity): State<Identity>) -> Response {
      }
  }
  
@@ -108,6 +113,31 @@ index 0d68f46..3c92f29 100644
 +    /// The model's audio row token (`<|audio|>`), the placeholder a span expands.
 +    audio_token: TokenId,
 +    method: MethodChoice,
++    duplex: Arc<Mutex<DuplexRegistry>>,
++}
++
++enum DuplexCommand {
++    Append(SpikeAppend),
++    Crop,
++    Cancel,
++}
++
++struct DuplexSession {
++    state: Mutex<DuplexState>,
++    notify: Arc<Notify>,
++    commands: mpsc::Sender<DuplexCommand>,
++}
++
++#[derive(Default)]
++struct DuplexState {
++    events: Vec<serde_json::Value>,
++    done: bool,
++}
++
++#[derive(Default)]
++struct DuplexRegistry {
++    next: u64,
++    sessions: BTreeMap<u64, Arc<DuplexSession>>,
 +}
 +
 +#[derive(Deserialize)]
@@ -133,6 +163,24 @@ index 0d68f46..3c92f29 100644
 +    /// that appends audio rows prefills only its own rows.
 +    #[serde(default)]
 +    cache: Option<bool>,
++    /// Test/app integration surface: append these rows after N accepted
++    /// tokens, on the same worker request and KV state.
++    #[serde(default)]
++    appends: Vec<SpikeAppend>,
++    #[serde(default)]
++    crop_after: Option<usize>,
++    #[serde(default)]
++    ignore_eos: bool,
++}
++
++#[derive(Deserialize)]
++struct SpikeAppend {
++    after_tokens: usize,
++    #[serde(default)]
++    before: String,
++    audio: Vec<SpikeAudio>,
++    #[serde(default)]
++    after: String,
 +}
 +
 +fn spike_error(message: String) -> Response {
@@ -214,12 +262,16 @@ index 0d68f46..3c92f29 100644
 +        seed: body.seed.unwrap_or(42),
 +        forced_quantum: 0,
 +        method: spike.method,
-+        end_of_generation: magnitude_generation::EndOfGeneration::Stop,
++        end_of_generation: if body.ignore_eos {
++            magnitude_generation::EndOfGeneration::Suppress
++        } else {
++            magnitude_generation::EndOfGeneration::Stop
++        },
 +        reasoning_budget: None,
 +    };
 +    // A later request that appends audio rows shares this prompt; keeping a
 +    // checkpoint just below its end lets it prefill only its own rows.
-+    let retention = if body.cache.unwrap_or(true) {
++    let retention = if body.appends.is_empty() && body.cache.unwrap_or(true) {
 +        PrefixRetention::Retain {
 +            cache_points: (prompt_tokens > 1).then(|| vec![prompt_tokens - 1]).unwrap_or_default(),
 +            user_branch: None,
@@ -255,10 +307,24 @@ index 0d68f46..3c92f29 100644
 +    let mut finish = None;
 +    let mut usage = None;
 +    let mut timing_ns = None;
++    let mut next_append = 0usize;
++    let mut append_first_ms = Vec::new();
++    let mut append_round_ms = Vec::new();
++    let mut append_round_started: Option<Instant> = None;
++    let mut append_started: Option<Instant> = None;
++    let mut crop_started: Option<Instant> = None;
++    let mut crop_first_ms = None;
++    let mut cropped_at = None;
 +    while let Some(event) = request.receive().await {
 +        match event {
-+            RequestEvent::Output(tokens) => {
-+                for token in tokens {
++            RequestEvent::Output(pieces) => {
++                if let Some(at) = crop_started.take() {
++                    crop_first_ms = Some(at.elapsed().as_secs_f64() * 1000.0);
++                }
++                if let Some(at) = append_started.take() {
++                    append_first_ms.push(at.elapsed().as_secs_f64() * 1000.0);
++                }
++                for token in pieces {
 +                    if first_token_ms.is_none() {
 +                        first_token_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
 +                    }
@@ -267,6 +333,66 @@ index 0d68f46..3c92f29 100644
 +                        text.push_str(&String::from_utf8_lossy(piece));
 +                    }
 +                }
++                if body.crop_after.is_some_and(|after| after <= generated.len())
++                    && cropped_at.is_none()
++                {
++                    let at = Instant::now();
++                    if let Err(error) = spike.engine.crop(request.id()) {
++                        return spike_error(format!("crop: {error}"));
++                    }
++                    cropped_at = Some(generated.len());
++                    crop_started = Some(at);
++                }
++                let output_stopped = generated.last().is_some_and(|token| {
++                    spike.host.shared_tokenizer().stop_tokens().contains(token)
++                });
++                while !output_stopped && body.appends.get(next_append).is_some_and(|append| {
++                    append.after_tokens <= generated.len()
++                }) {
++                    let append = &body.appends[next_append];
++                    next_append += 1;
++                    let mut suffix_tokens = Vec::new();
++                    let mut suffix_conditioned = Vec::new();
++                    if !append.before.is_empty() {
++                        let encoded = match spike.host.shared_tokenizer().encode_sequence(&append.before) {
++                            Ok(encoded) => encoded,
++                            Err(error) => return spike_error(format!("append tokenization: {error}")),
++                        };
++                        suffix_tokens.extend(encoded.tokens);
++                    }
++                    for entry in &append.audio {
++                        let bytes = match std::fs::read(Path::new(&entry.file)) {
++                            Ok(bytes) => bytes,
++                            Err(error) => return spike_error(format!("reading {}: {error}", entry.file)),
++                        };
++                        let rows = match HostFeatureRows::new(entry.rows, bytes) {
++                            Ok(rows) => rows,
++                            Err(error) => return spike_error(format!("audio rows for {}: {error}", entry.file)),
++                        };
++                        let start = suffix_tokens.len();
++                        suffix_tokens.extend(std::iter::repeat_n(spike.audio_token, entry.rows));
++                        suffix_conditioned.push((start..suffix_tokens.len(), rows));
++                    }
++                    if !append.after.is_empty() {
++                        let encoded = match spike.host.shared_tokenizer().encode_sequence(&append.after) {
++                            Ok(encoded) => encoded,
++                            Err(error) => return spike_error(format!("append tokenization: {error}")),
++                        };
++                        suffix_tokens.extend(encoded.tokens);
++                    }
++                    let input = match spike.host.prepare_conditioned_input(suffix_tokens, suffix_conditioned) {
++                        Ok(input) => input,
++                        Err(error) => return spike_error(error.to_string()),
++                    };
++                    let at = Instant::now();
++                    if let Some(previous) = append_round_started.replace(at) {
++                        append_round_ms.push(previous.elapsed().as_secs_f64() * 1000.0);
++                    }
++                    if let Err(error) = spike.engine.append(request.id(), input) {
++                        return spike_error(format!("append: {error}"));
++                    }
++                    append_started = Some(at);
++                }
 +            }
 +            RequestEvent::Completed {
 +                finish: stop,
@@ -274,6 +400,9 @@ index 0d68f46..3c92f29 100644
 +                timings,
 +                ..
 +            } => {
++                if let Some(previous) = append_round_started.take() {
++                    append_round_ms.push(previous.elapsed().as_secs_f64() * 1000.0);
++                }
 +                finish = Some(stop);
 +                usage = Some(counted);
 +                timing_ns = Some((timings.prompt_ns, timings.predicted_ns));
@@ -320,14 +449,266 @@ index 0d68f46..3c92f29 100644
 +        "decode_ms": timing_ns.map(|(_, predicted)| predicted as f64 / 1e6),
 +        "first_token_ms": first_token_ms,
 +        "wall_ms": started.elapsed().as_secs_f64() * 1000.0,
++        "appends": next_append,
++        "append_first_ms": append_first_ms,
++        "append_round_ms": append_round_ms,
++        "cropped_at": cropped_at,
++        "crop_first_ms": crop_first_ms,
 +    }))
 +    .into_response()
++}
++
++#[derive(Deserialize)]
++struct DuplexStart {
++    id: u64,
++}
++
++#[derive(Deserialize)]
++struct DuplexPoll {
++    id: u64,
++    since: usize,
++    wait_ms: Option<u64>,
++}
++
++#[derive(Deserialize)]
++struct DuplexCommandBody {
++    id: u64,
++    #[serde(default)]
++    before: String,
++    #[serde(default)]
++    audio: Vec<SpikeAudio>,
++    #[serde(default)]
++    after: String,
++    #[serde(default)]
++    crop: bool,
++    #[serde(default)]
++    cancel: bool,
++    #[serde(default)]
++    close: bool,
++}
++
++fn duplex_session(spike: &Spike, id: u64) -> Option<Arc<DuplexSession>> {
++    spike.duplex.lock().unwrap().sessions.get(&id).cloned()
++}
++
++async fn duplex_start(State(identity): State<Identity>, body: String) -> Response {
++    let spike = Arc::clone(&identity.spike);
++    let body: SpikeBody = match serde_json::from_str(&body) {
++        Ok(body) => body,
++        Err(error) => return spike_error(format!("request body: {error}")),
++    };
++    let (commands, receiver) = mpsc::channel(64);
++    let session = Arc::new(DuplexSession {
++        state: Mutex::new(DuplexState::default()),
++        notify: Arc::new(Notify::new()),
++        commands,
++    });
++    let id = {
++        let mut registry = spike.duplex.lock().unwrap();
++        registry.next += 1;
++        let id = registry.next;
++        registry.sessions.insert(id, session.clone());
++        id
++    };
++    let context_tokens = identity.context_tokens;
++    let vocabulary = identity.vocabulary;
++    tokio::spawn(async move {
++        duplex_run(spike, context_tokens, vocabulary, body, session, receiver).await;
++    });
++    Json(json!({"id": id})).into_response()
++}
++
++async fn duplex_poll(State(identity): State<Identity>, body: String) -> Response {
++    let body: DuplexPoll = match serde_json::from_str(&body) {
++        Ok(body) => body,
++        Err(error) => return spike_error(format!("request body: {error}")),
++    };
++    let Some(session) = duplex_session(&identity.spike, body.id) else {
++        return spike_error("unknown duplex session".into());
++    };
++    let wait = Duration::from_millis(body.wait_ms.unwrap_or(0));
++    let notified = session.notify.notified();
++    let empty = {
++        let state = session.state.lock().unwrap();
++        state.events.len() <= body.since && !state.done
++    };
++    if empty && !wait.is_zero() {
++        let _ = tokio::time::timeout(wait, notified).await;
++    }
++    let state = session.state.lock().unwrap();
++    let events = state.events[body.since.min(state.events.len())..].to_vec();
++    Json(json!({
++        "events": events,
++        "next": state.events.len(),
++        "done": state.done,
++    }))
++        .into_response()
++}
++
++async fn duplex_command(State(identity): State<Identity>, body: String) -> Response {
++    let body: DuplexCommandBody = match serde_json::from_str(&body) {
++        Ok(body) => body,
++        Err(error) => return spike_error(format!("request body: {error}")),
++    };
++    if body.close {
++        identity.spike.duplex.lock().unwrap().sessions.remove(&body.id);
++        return Json(json!({"closed": true})).into_response();
++    }
++    let Some(session) = duplex_session(&identity.spike, body.id) else {
++        return spike_error("unknown duplex session".into());
++    };
++    let command = if body.cancel {
++        DuplexCommand::Cancel
++    } else if body.crop {
++        DuplexCommand::Crop
++    } else {
++        DuplexCommand::Append(SpikeAppend {
++            after_tokens: 0,
++            before: body.before,
++            audio: body.audio,
++            after: body.after,
++        })
++    };
++    match session.commands.send(command).await {
++        Ok(()) => Json(json!({"accepted": true})).into_response(),
++        Err(_) => spike_error("duplex session has ended".into()),
++    }
++}
++
++fn duplex_push(session: &DuplexSession, event: serde_json::Value) {
++    session.state.lock().unwrap().events.push(event);
++    session.notify.notify_waiters();
++}
++
++fn duplex_done(session: &DuplexSession) {
++    session.state.lock().unwrap().done = true;
++    session.notify.notify_waiters();
++}
++
++async fn duplex_run(
++    spike: Arc<Spike>,
++    context_tokens: u64,
++    vocabulary: u64,
++    body: SpikeBody,
++    session: Arc<DuplexSession>,
++    mut commands: mpsc::Receiver<DuplexCommand>,
++) {
++    let result = async {
++        let (tokens, conditioned) = spike_input(&spike, &body)?;
++        let prompt_tokens = tokens.len();
++        let input = spike
++            .host
++            .prepare_conditioned_input(tokens, conditioned)
++            .map_err(|error| error.to_string())?;
++        let temperature = body.temperature.unwrap_or(0.0);
++        let options = GenerationOptions {
++            max_tokens: body.max_tokens.unwrap_or(32).min(context_tokens as usize),
++            output_capacity: 64,
++            context_limit: context_tokens as usize,
++            vocabulary: vocabulary as usize,
++            stop_tokens: spike.host.shared_tokenizer().stop_tokens().clone(),
++            suppressed_tokens: spike.host.shared_tokenizer().suppressed_tokens().clone(),
++            sampling: if temperature == 0.0 { Sampling::Greedy } else { Sampling::Categorical },
++            shaping: Shaping { temperature, ..Shaping::default() },
++            seed: body.seed.unwrap_or(42),
++            forced_quantum: 0,
++            method: spike.method,
++            end_of_generation: if body.ignore_eos {
++                magnitude_generation::EndOfGeneration::Suppress
++            } else {
++                magnitude_generation::EndOfGeneration::Stop
++            },
++            reasoning_budget: None,
++        };
++        let started = Instant::now();
++        let mut request = spike
++            .engine
++            .admit(RequestOptions {
++                input,
++                options,
++                constraint: None,
++                retention: PrefixRetention::Transient,
++                output_capacity: 64,
++            })
++            .await
++            .map_err(|error| error.to_string())?;
++        loop {
++            tokio::select! {
++                command = commands.recv() => {
++                    let Some(command) = command else { break; };
++                    match command {
++                        DuplexCommand::Cancel => break,
++                        DuplexCommand::Crop => spike.engine.crop(request.id()).map_err(|error| error.to_string())?,
++                        DuplexCommand::Append(append) => {
++                            let mut suffix_tokens = Vec::new();
++                            let mut suffix_conditioned = Vec::new();
++                            if !append.before.is_empty() {
++                                let encoded = spike.host.shared_tokenizer().encode_sequence(&append.before)
++                                    .map_err(|error| error.to_string())?;
++                                suffix_tokens.extend(encoded.tokens);
++                            }
++                            for entry in &append.audio {
++                                let bytes = std::fs::read(Path::new(&entry.file))
++                                    .map_err(|error| format!("reading {}: {error}", entry.file))?;
++                                let rows = HostFeatureRows::new(entry.rows, bytes)
++                                    .map_err(|error| format!("audio rows for {}: {error}", entry.file))?;
++                                let start = suffix_tokens.len();
++                                suffix_tokens.extend(std::iter::repeat_n(spike.audio_token, entry.rows));
++                                suffix_conditioned.push((start..suffix_tokens.len(), rows));
++                            }
++                            if !append.after.is_empty() {
++                                let encoded = spike.host.shared_tokenizer().encode_sequence(&append.after)
++                                    .map_err(|error| error.to_string())?;
++                                suffix_tokens.extend(encoded.tokens);
++                            }
++                            let input = spike.host.prepare_conditioned_input(suffix_tokens, suffix_conditioned)
++                                .map_err(|error| error.to_string())?;
++                            spike.engine.append(request.id(), input).map_err(|error| error.to_string())?;
++                        }
++                    }
++                }
++                event = request.receive() => {
++                    let Some(event) = event else { break; };
++                    match event {
++                        RequestEvent::Output(pieces) => {
++                            let mut text = String::new();
++                            let ids = pieces.iter().map(|token| token.token.0).collect::<Vec<_>>();
++                            let epochs = pieces.iter().map(|token| token.epoch).collect::<Vec<_>>();
++                            for token in pieces {
++                                if let Ok(piece) = spike.host.shared_tokenizer().piece(token.token, false) {
++                                    text.push_str(&String::from_utf8_lossy(piece));
++                                }
++                            }
++                            duplex_push(&session, json!({"tokens": ids, "text": text, "epochs": epochs}));
++                        }
++                        RequestEvent::Completed { finish, usage, timings, .. } => {
++                            duplex_push(&session, json!({
++                                "completed": true,
++                                "finish": format!("{finish:?}"),
++                                "usage": usage,
++                                "prompt_ns": timings.prompt_ns,
++                                "predicted_ns": timings.predicted_ns,
++                                "wall_ms": started.elapsed().as_secs_f64() * 1000.0,
++                            }));
++                        }
++                        RequestEvent::Failed(error) => return Err(error.to_string()),
++                    }
++                }
++            }
++        }
++        Ok::<(), String>(())
++    }
++    .await;
++    if let Err(error) = result {
++        duplex_push(&session, json!({"error": error}));
++    }
++    duplex_done(&session);
 +}
 +
  /// The argument this executable runs the engine's worker under: what it
  /// starts itself as for a model's Prepare.
  const WORKER_ARGUMENT: &str = "--worker";
-@@ -458,12 +697,34 @@ fn run() -> Result<(), String> {
+@@ -458,12 +1075,35 @@ fn run() -> Result<(), String> {
      );
      let backend = ready.ready_info().backend;
      let (host, engine, _) = ready.into_parts();
@@ -351,6 +732,7 @@ index 0d68f46..3c92f29 100644
 +        vocabulary: vocabulary as usize,
 +        audio_token,
 +        method: MethodChoice::Plain,
++        duplex: Arc::new(Mutex::new(DuplexRegistry::default())),
 +    });
      let identity = Identity {
          model: options.served_model.clone(),
@@ -362,19 +744,55 @@ index 0d68f46..3c92f29 100644
      };
      let serving = Serving::new(Arc::new(Standalone {
          engine: SingleEngine::new(options.served_model.clone(), host, engine),
-@@ -476,6 +737,7 @@ fn run() -> Result<(), String> {
+@@ -476,6 +1116,10 @@ fn run() -> Result<(), String> {
          .route("/health", get(health))
          .route("/v1/models", get(models))
          .route("/v1/memory", get(memory))
 +        .route("/v1/spike/audio", post(spike_audio))
++        .route("/v1/spike/duplex/start", post(duplex_start))
++        .route("/v1/spike/duplex/poll", post(duplex_poll))
++        .route("/v1/spike/duplex/command", post(duplex_command))
          .with_state(identity)
          .merge(
              Router::new()
 diff --git a/inference/engine/executor/src/domain/input.rs b/inference/engine/executor/src/domain/input.rs
-index 717d47d..f51d301 100644
+index 717d47d..788fbe2 100644
 --- a/inference/engine/executor/src/domain/input.rs
 +++ b/inference/engine/executor/src/domain/input.rs
-@@ -280,7 +280,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
+@@ -49,6 +49,32 @@ impl TokenHistory {
+ }
+ 
+ impl<F: ProgramFamily> ExecutorDomain<F> {
++    /// Extend a resident request's admitted input at its accepted causal end.
++    /// Existing device features are retained; `publish_host_features` uploads
++    /// only identities introduced by the suffix.
++    pub fn append_input(
++        &mut self,
++        request: RequestId,
++        generated: &[TokenId],
++        suffix: PreparedModelInput,
++    ) -> Result<PreparedModelInput, String> {
++        let entry = self
++            .requests
++            .get_mut(&request)
++            .ok_or_else(|| format!("request {} is not open", request.0))?;
++        if entry.resident().is_none() {
++            return Err(format!("request {} is not resident", request.0));
++        }
++        let input = entry
++            .input
++            .appended(&self.definition, generated, suffix)
++            .map_err(|error| error.to_string())?;
++        entry.input = input;
++        self.publish_host_features(request)
++            .map_err(|error| error.to_string())?;
++        Ok(self.requests[&request].input.clone())
++    }
++
+     /// Install a request's prepared input for its lifetime. It is not
+     /// resident until [`Self::open_state`]; its images are encoded then.
+     pub fn install_input(
+@@ -280,7 +306,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
              .iter()
              .filter(|span| span.start < end && position < span.end)
          {
@@ -386,7 +804,7 @@ index 717d47d..f51d301 100644
              }
              let features = resident
 diff --git a/inference/engine/executor/src/domain/ownership.rs b/inference/engine/executor/src/domain/ownership.rs
-index 4625bfc..59f945d 100644
+index 4625bfc..49d29b6 100644
 --- a/inference/engine/executor/src/domain/ownership.rs
 +++ b/inference/engine/executor/src/domain/ownership.rs
 @@ -175,7 +175,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
@@ -409,14 +827,14 @@ index 4625bfc..59f945d 100644
          self.activate_components();
          if encodes.is_empty() {
              self.idle_optional();
-@@ -233,6 +237,60 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
+@@ -233,6 +237,90 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
          Ok(encodes)
      }
  
 +    /// Publish every host-computed conditioning span of `request` as features
 +    /// its resident state slices, once at open. A span the host already
 +    /// encoded (S14: audio soft tokens) needs no device encoder.
-+    fn publish_host_features(&mut self, request: RequestId) -> Result<(), DomainError> {
++    pub(super) fn publish_host_features(&mut self, request: RequestId) -> Result<(), DomainError> {
 +        let rows = {
 +            let entry = self
 +                .requests
@@ -433,6 +851,14 @@ index 4625bfc..59f945d 100644
 +            let mut published = BTreeMap::new();
 +            let claiming = keeping.claims();
 +            for (identity, rows) in &rows {
++                if self
++                    .requests
++                    .get(&request)
++                    .and_then(|entry| entry.resident())
++                    .is_some_and(|resident| resident.image_features.contains_key(identity))
++                {
++                    continue;
++                }
 +                let extents = [rows.rows() as u64, hidden];
 +                let bytes = extents[0].saturating_mul(hidden).saturating_mul(4);
 +                let mut held = self.claim_growth(
@@ -467,11 +893,33 @@ index 4625bfc..59f945d 100644
 +        Ok(())
 +    }
 +
++    /// Rewind a resident Plain request to `position`, using the same state
++    /// checkpoint fork as prefix resume and speculative rejection.
++    pub fn crop_state(&mut self, request: RequestId, position: usize) -> Result<(), String> {
++        let entry = self
++            .requests
++            .get_mut(&request)
++            .ok_or_else(|| format!("request {} is not open", request.0))?;
++        let resident = entry
++            .resident_mut()
++            .ok_or_else(|| format!("request {} is not resident", request.0))?;
++        let target = resident
++            .target
++            .as_ref()
++            .ok_or("duplex crop requires target state")?
++            .checkpoint()
++            .fork_at(position)
++            .map_err(|error| error.to_string())?;
++        resident.target = Some(target);
++        resident.tokens.feed(position, &[])?;
++        Ok(())
++    }
++
      /// A test's open of `request` about to write the load's served context:
      /// its whole context reserved ([`Self::open_state`]); refused as invariant while a
      /// chain is under way, which a test opens beside only to see deferred.
 diff --git a/inference/engine/families/contracts/src/inputs.rs b/inference/engine/families/contracts/src/inputs.rs
-index 0af0dab..e8ec636 100644
+index 0af0dab..6e850af 100644
 --- a/inference/engine/families/contracts/src/inputs.rs
 +++ b/inference/engine/families/contracts/src/inputs.rs
 @@ -258,6 +258,11 @@ impl PreparedVisionInput {
@@ -650,7 +1098,63 @@ index 0af0dab..e8ec636 100644
          })
      }
  
-@@ -399,6 +505,12 @@ impl PreparedModelInput {
+@@ -394,11 +500,68 @@ impl PreparedModelInput {
+             .expect("prepared input coordinates are validated at construction")
+     }
+ 
++    /// Append a suffix after tokens the worker has already generated. The
++    /// suffix arrives with its own relative span/coordinate positions; this
++    /// closes one full prepared input at the worker's actual round boundary.
++    pub fn appended(
++        &self,
++        definition: &ModelDefinition,
++        generated: &[TokenId],
++        suffix: PreparedModelInput,
++    ) -> Result<Self, InputPreparationError> {
++        let causal_end = self.tokens.len() + generated.len();
++        let mut tokens = self.tokens.clone();
++        tokens.extend_from_slice(generated);
++        tokens.extend_from_slice(&suffix.tokens);
++        let mut spans = self.layout.spans().to_vec();
++        spans.extend(suffix.layout.spans().iter().map(|span| {
++            let mut span = span.clone();
++            span.start += causal_end;
++            span.end += causal_end;
++            span
++        }));
++        let layout = InputLayout::new(tokens.len(), spans)
++            .map_err(|_| InputPreparationError::InputAlignment)?;
++        let old_coordinates = self.prompt_coordinates();
++        let mut coordinates = self.coordinates.clone();
++        coordinates.extend((0..generated.len()).map(|index| {
++            old_coordinates
++                .coordinate_at(self.tokens.len() + index)
++                .expect("validated continuation coordinate")
++        }));
++        coordinates.extend((0..suffix.tokens.len()).map(|index| {
++            let axes = suffix
++                .prompt_coordinates()
++                .coordinate_at(index)
++                .expect("validated suffix coordinate");
++            axes.map(|axis| axis + causal_end as i32)
++        }));
++        let mut vision = self.vision.clone();
++        vision.extend(suffix.vision);
++        let mut host_features = self.host_features.clone();
++        host_features.extend(suffix.host_features);
++        Self::with_host_features(
++            definition,
++            TokenPlan::new(tokens, layout).map_err(|_| InputPreparationError::InputAlignment)?,
++            coordinates,
++            causal_end + suffix.tokens.len(),
++            (0..=causal_end + suffix.tokens.len()).collect(),
++            vision,
++            host_features,
++        )
++    }
++
+     /// The distinct images, keyed by the identity their spans name.
+     pub fn vision(&self) -> &BTreeMap<String, PreparedVisionInput> {
          &self.vision
      }
  
@@ -663,7 +1167,7 @@ index 0af0dab..e8ec636 100644
      /// The prepared row index at source prompt token boundary `position`,
      /// recorded directly by the expanding [`ModelInputAdapter`].
      pub fn prompt_position_row(&self, position: usize) -> Option<usize> {
-@@ -436,13 +548,14 @@ impl PreparedModelInput {
+@@ -436,13 +599,14 @@ impl PreparedModelInput {
                  Ok((identity, image))
              })
              .collect::<Result<_, InputPreparationError>>()?;
@@ -694,6 +1198,387 @@ index 3df8b43..4f5e517 100644
  };
  pub use vision::{
      CellGridPadding, CellReduction, FEATURE_LAYOUT_END, FEATURE_LAYOUT_PAD,
+diff --git a/inference/engine/generation/src/controls.rs b/inference/engine/generation/src/controls.rs
+index 3269d89..916a0c7 100644
+--- a/inference/engine/generation/src/controls.rs
++++ b/inference/engine/generation/src/controls.rs
+@@ -259,6 +259,22 @@ impl Constraint for Controlled {
+         self.position
+     }
+ 
++    fn rebased(&self, position: usize) -> Option<Box<dyn Constraint>> {
++        // Stop-token suppression and the never-selected set are positional
++        // facts about the vocabulary only: a duplex append or crop may keep
++        // them while the generated prefix restarts at zero.
++        (self.inner.is_none() && self.budget.is_none()).then(|| {
++            Box::new(Self {
++                inner: None,
++                suppressed: self.suppressed.clone(),
++                suppressed_base: self.suppressed_base.clone(),
++                budget: None,
++                vocabulary: self.vocabulary,
++                position,
++            }) as Box<dyn Constraint>
++        })
++    }
++
+     fn fork(&self) -> Box<dyn Constraint> {
+         Box::new(Self {
+             inner: self.inner.as_ref().map(|inner| inner.fork()),
+diff --git a/inference/engine/generation/src/lib.rs b/inference/engine/generation/src/lib.rs
+index 6a01888..b818aaa 100644
+--- a/inference/engine/generation/src/lib.rs
++++ b/inference/engine/generation/src/lib.rs
+@@ -74,6 +74,12 @@ struct ObservedPricing {
+ /// it cannot mutate the original state, and installing it cannot fail after commit.
+ pub trait Constraint: Send {
+     fn position(&self) -> usize;
++    /// A matcher for the same controls after a duplex append or crop rebased
++    /// the generated prefix to `position`. `None` when the control is
++    /// positional (a grammar or a reasoning budget) and cannot be rebased.
++    fn rebased(&self, _position: usize) -> Option<Box<dyn Constraint>> {
++        None
++    }
+     /// Independent matcher at the same accepted position, including terminal state.
+     fn fork(&self) -> Box<dyn Constraint>;
+     fn stage(&self, tokens: &[TokenId]) -> Result<Box<dyn Constraint>, String>;
+@@ -265,6 +271,9 @@ pub struct PendingReconciliation {
+ pub struct OutputToken {
+     pub index: usize,
+     pub token: TokenId,
++    /// Zero for ordinary output; incremented when a duplex crop rewinds KV.
++    #[serde(default)]
++    pub epoch: usize,
+ }
+ 
+ /// The outcome of starting the next round. Method (drafter) work starts no
+@@ -373,6 +382,13 @@ pub struct Generation {
+     options: Options,
+     constraint: Option<Box<dyn Constraint>>,
+     generated: Vec<TokenId>,
++    /// Tokens emitted before a duplex append rebased them into `prompt`.
++    completed_before: usize,
++    stream_epoch: usize,
++    /// Whether the request's selection control is positional (grammar or a
++    /// reasoning budget). Duplex append/crop rebase the causal prefix, so only
++    /// position-independent controls (stop-token suppression) may stay.
++    constraint_rebaseable: bool,
+     output: VecDeque<OutputToken>,
+     published: usize,
+     resident_position: usize,
+@@ -471,6 +487,7 @@ impl Generation {
+             method_factory
+         };
+         let finish = (options.max_tokens == 0).then_some(FinishReason::Length);
++        let constraint_rebaseable = constraint.is_none() && options.reasoning_budget.is_none();
+         let constraint = controls::Controlled::compose(
+             constraint,
+             options.end_of_generation,
+@@ -488,6 +505,9 @@ impl Generation {
+             options,
+             constraint,
+             generated: Vec::new(),
++            completed_before: 0,
++            stream_epoch: 0,
++            constraint_rebaseable,
+             output: VecDeque::new(),
+             published: 0,
+             resident_position: 0,
+@@ -540,16 +560,147 @@ impl Generation {
+     pub fn generated(&self) -> &[TokenId] {
+         &self.generated
+     }
++    /// Append conditioned rows at the current causal end without rebuilding
++    /// the request or its KV state. Accepted generated tokens become prompt
++    /// rows, so only the not-yet-resident successor and the new suffix are
++    /// forwarded. The output stream keeps its original indices.
++    ///
++    /// This first duplex surface is deliberately limited to unconstrained
++    /// greedy Plain generation. Speculative state and grammar positions must
++    /// not be rebased behind the executor's back.
++    pub fn append_prompt(
++        &mut self,
++        tokens: Vec<TokenId>,
++        layout: InputLayout,
++        coordinates: PromptCoordinates,
++    ) -> Result<(), String> {
++        self.can_append()?;
++        let generated = self.generated.len();
++        let causal_end = self
++            .prompt
++            .len()
++            .checked_add(generated)
++            .ok_or("duplex append position exhausted")?;
++        if tokens.len() <= causal_end
++            || tokens.get(..self.prompt.len()) != Some(self.prompt.as_slice())
++            || tokens.get(self.prompt.len()..causal_end) != Some(self.generated.as_slice())
++            || layout.count() != tokens.len()
++            || coordinates.len() != tokens.len()
++            || self.resident_position > causal_end
++            || self.accepted_position != causal_end
++        {
++            return Err(format!(
++                "duplex append does not extend the accepted causal prefix: old_prompt={} generated={} new_tokens={} layout={} coordinates={} resident={} accepted={} prompt_match={} generated_match={}",
++                self.prompt.len(),
++                generated,
++                tokens.len(),
++                layout.count(),
++                coordinates.len(),
++                self.resident_position,
++                self.accepted_position,
++                tokens.get(..self.prompt.len()) == Some(self.prompt.as_slice()),
++                tokens.get(self.prompt.len()..causal_end) == Some(self.generated.as_slice()),
++            ));
++        }
++        self.options.max_tokens = self
++            .options
++            .max_tokens
++            .checked_sub(generated)
++            .ok_or("duplex append exceeds the remaining output budget")?;
++        self.completed_before += generated;
++        self.prompt = tokens;
++        self.layout = layout;
++        self.coordinates = coordinates;
++        self.generated.clear();
++        self.constraint = match self.constraint.take() {
++            Some(constraint) => Some(
++                constraint
++                    .rebased(0)
++                    .ok_or("duplex append cannot rebase the selection control")?,
++            ),
++            None => None,
++        };
++        self.stream_epoch += 1;
++        self.method = self.method_factory.create(None)?;
++        self.prefix_stops.clear();
++        Ok(())
++    }
++
++    /// Whether [`Self::append_prompt`] may accept a suffix now. Checked before
++    /// the domain installs the suffix, so a refused append leaves no trace.
++    pub fn can_append(&self) -> Result<(), String> {
++        if self.options.method != MethodChoice::Plain
++            || self.options.sampling != Sampling::Greedy
++            || !self.constraint_rebaseable
++            || self.finish.is_some()
++            || self.active_pass.is_some()
++            || !matches!(self.prefix_reuse, PrefixReuse::Transient)
++        {
++            return Err(format!(
++                "duplex append requires live unconstrained greedy Plain generation: method={:?} sampling={:?} positional_constraint={} finish={:?} active_pass={} reusable={}",
++                self.options.method,
++                self.options.sampling,
++                !self.constraint_rebaseable,
++                self.finish,
++                self.active_pass.is_some(),
++                !matches!(self.prefix_reuse, PrefixReuse::Transient),
++            ));
++        }
++        Ok(())
++    }
++
++    /// Drop every generated row and return to the prompt's selecting row.
++    /// The executor performs the matching KV `fork_at`; already published
++    /// output keeps its stream indices, while unpublished output is dropped.
++    pub fn crop_generated(&mut self) -> Result<usize, String> {
++        self.can_crop()?;
++        let position = self
++            .prompt
++            .len()
++            .checked_sub(1)
++            .ok_or("duplex crop requires a nonempty prompt")?;
++        self.generated.clear();
++        self.output.clear();
++        self.constraint = match self.constraint.take() {
++            Some(constraint) => Some(
++                constraint
++                    .rebased(0)
++                    .ok_or("duplex crop cannot rebase the selection control")?,
++            ),
++            None => None,
++        };
++        self.stream_epoch += 1;
++        self.resident_position = position;
++        self.accepted_position = self.prompt.len();
++        self.reconciliation_target = position;
++        self.finish = None;
++        self.method = self.method_factory.create(None)?;
++        self.two_row = None;
++        Ok(position)
++    }
++
++    /// Whether [`Self::crop_generated`] may rewind now.
++    pub fn can_crop(&self) -> Result<(), String> {
++        if self.options.method != MethodChoice::Plain
++            || !self.constraint_rebaseable
++            || self.completed_before != 0
++            || self.active_pass.is_some()
++            || !matches!(self.prefix_reuse, PrefixReuse::Transient)
++        {
++            return Err("duplex crop requires unrebased unconstrained Plain generation".into());
++        }
++        Ok(())
++    }
+     pub fn usage(&self) -> Usage {
+         Usage {
+             prompt_tokens: self.prompt.len(),
+-            completion_tokens: self.generated.len(),
++            completion_tokens: self.completed_before + self.generated.len(),
+         }
+     }
+     pub fn detailed_usage(&self) -> DetailedUsage {
+         DetailedUsage {
+             prompt_tokens: self.prompt.len(),
+-            completion_tokens: self.generated.len(),
++            completion_tokens: self.completed_before + self.generated.len(),
+             cached_tokens: self.cached_tokens,
+             draft_n: self.draft_stats.proposed,
+             draft_n_accepted: self.draft_stats.accepted,
+@@ -2011,7 +2162,7 @@ impl Generation {
+                 .published
+                 .checked_add(output.len())
+                 .ok_or("output index exhausted")?;
+-            output.push_back(OutputToken { index, token });
++            output.push_back(OutputToken { index, token, epoch: self.stream_epoch });
+         }
+         if finish.is_none() && generated.len() >= self.options.max_tokens {
+             finish = Some(FinishReason::Length);
+diff --git a/inference/engine/scheduler/src/owner.rs b/inference/engine/scheduler/src/owner.rs
+index 423d0fc..2ee4a59 100644
+--- a/inference/engine/scheduler/src/owner.rs
++++ b/inference/engine/scheduler/src/owner.rs
+@@ -1463,6 +1463,10 @@ struct Service<F: ProgramFamily> {
+     scheduler: Scheduler,
+     /// Requests outside the pipeline.
+     requests: BTreeMap<RequestId, Request>,
++    /// Duplex suffixes wait here while their request is in flight. They are
++    /// installed only between rounds, never into a started target round.
++    appends: BTreeMap<RequestId, Vec<PreparedModelInput>>,
++    crops: BTreeSet<RequestId>,
+     epoch: AvailabilityEpoch,
+     now: u64,
+     prefix_cache: std::rc::Rc<std::cell::RefCell<PrefixCache<std::rc::Rc<ResumeState>>>>,
+@@ -1738,6 +1742,14 @@ pub struct Owner<F: ProgramFamily = NativeFamily> {
+ }
+ 
+ impl<F: ProgramFamily> Owner<F> {
++    pub fn append(&mut self, request: RequestId, input: PreparedModelInput) {
++        self.service.appends.entry(request).or_default().push(input);
++    }
++
++    pub fn crop(&mut self, request: RequestId) {
++        self.service.crops.insert(request);
++    }
++
+     pub fn new(
+         domain: Box<ExecutorDomain<F>>,
+         bindings: StateBindings,
+@@ -1787,6 +1799,8 @@ impl<F: ProgramFamily> Owner<F> {
+                 domain,
+                 scheduler: Scheduler::new(limits)?,
+                 requests: BTreeMap::new(),
++                appends: BTreeMap::new(),
++                crops: BTreeSet::new(),
+                 epoch: AvailabilityEpoch::default(),
+                 now: 0,
+                 prefix_cache,
+@@ -3305,7 +3319,59 @@ impl<F: ProgramFamily> Service<F> {
+     /// End the waits that have ended in place, then report the requests
+     /// selection can start while keeping every record owner-held in
+     /// `self.requests`.
+-    fn selectable_requests(&mut self) -> BTreeSet<RequestId> {
++    fn selectable_requests(&mut self) -> Result<BTreeSet<RequestId>, Fatal> {
++        let ready = self
++            .appends
++            .keys()
++            .copied()
++            .filter(|id| {
++                self.requests.get(id).is_some_and(|request| {
++                    matches!(request.state, State::Between(_, Stage::Ready | Stage::AwaitingCredit))
++                })
++            })
++            .collect::<Vec<_>>();
++        for id in ready {
++            if self.crops.remove(&id) {
++                let request = self.requests.get_mut(&id).expect("crop request checked above");
++                let State::Between(generation, _) = &mut request.state else {
++                    unreachable!()
++                };
++                match generation.crop_generated() {
++                    Ok(position) => self
++                        .domain
++                        .crop_state(id, position)
++                        .map_err(|error| (None, invariant("duplex crop state")(error)))?,
++                    // A crop that arrived after the request stopped is a client
++                    // race, not an engine invariant: keep the session alive.
++                    Err(error) => eprintln!("magnitude-engine: duplex crop skipped: {error}"),
++                }
++            }
++            let appends = self.appends.remove(&id).unwrap_or_default();
++            for input in appends {
++                let request = self.requests.get_mut(&id).expect("append request checked above");
++                let State::Between(generation, _) = &mut request.state else {
++                    unreachable!()
++                };
++                if generation.finish_reason().is_some() {
++                    continue;
++                }
++                if let Err(error) = generation.can_append() {
++                    eprintln!("magnitude-engine: duplex append skipped: {error}");
++                    continue;
++                }
++                let input = self
++                    .domain
++                    .append_input(id, generation.generated(), input)
++                    .map_err(|error| (None, invariant("duplex append input")(error)))?;
++                generation
++                    .append_prompt(
++                        input.tokens().to_vec(),
++                        input.layout().clone(),
++                        input.prompt_coordinates(),
++                    )
++                    .map_err(|error| (None, invariant("duplex append")(error)))?;
++            }
++        }
+         let epoch = self.epoch;
+         let awaiting = self
+             .requests
+@@ -3382,11 +3448,11 @@ impl<F: ProgramFamily> Service<F> {
+                 selectable.insert(id);
+             }
+         }
+-        selectable
++        Ok(selectable)
+     }
+ 
+     fn select(&mut self, bindings: &mut StateBindings) -> Result<Selected, Fatal> {
+-        let selectable = self.selectable_requests();
++        let selectable = self.selectable_requests()?;
+         let mut holder = self.domain.chain_holder();
+         // A holder that is no longer scheduled ended mid-chain: its chain
+         // concludes, its state the one its reconciled chunks reached.
+@@ -7117,7 +7183,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
+         owner.cancel(producer);
+         owner.service.publish_ready().unwrap();
+         assert!(!owner.service.requests.contains_key(&producer));
+-        let selectable = owner.service.selectable_requests();
++        let selectable = owner.service.selectable_requests().unwrap();
+         assert!(selectable.contains(&waiter), "waiter releases immediately when its real producer exits");
+         assert!(matches!(owner.service.requests[&waiter].state, State::Between(_, Stage::NonResident(None))));
+         assert!(selectable.contains(&unrelated));
+diff --git a/inference/engine/scheduler/src/protocol.rs b/inference/engine/scheduler/src/protocol.rs
+index 829079e..fc251dd 100644
+--- a/inference/engine/scheduler/src/protocol.rs
++++ b/inference/engine/scheduler/src/protocol.rs
+@@ -29,6 +29,8 @@ pub struct AdmitRequest {
+ 
+ pub enum WorkerCommand {
+     Admit(AdmitRequest),
++    Append { request: RequestId, input: PreparedModelInput },
++    Crop { request: RequestId },
+     Stop { request: RequestId },
+     Status { request: RequestId },
+     /// The memory heap's classified holdings and standing.
 diff --git a/inference/engine/src/host.rs b/inference/engine/src/host.rs
 index 454806f..cbfc5a9 100644
 --- a/inference/engine/src/host.rs
@@ -799,11 +1684,70 @@ index 454806f..cbfc5a9 100644
      fn prepare_with(
          &self,
          definition: &ModelDefinition,
+diff --git a/inference/engine/src/worker/client.rs b/inference/engine/src/worker/client.rs
+index 8186919..1cad6cc 100644
+--- a/inference/engine/src/worker/client.rs
++++ b/inference/engine/src/worker/client.rs
+@@ -915,6 +915,21 @@ impl EngineClient {
+         Self::wait(reply).await
+     }
+ 
++    /// Queue a duplex suffix for an admitted request. The worker applies it
++    /// between target rounds and preserves the request's KV state and output.
++    pub fn append(
++        &self,
++        request_id: HostRequestId,
++        input: PreparedModelInput,
++    ) -> Result<(), RequestError> {
++        self.connection.send(HostMessage::Append { request_id, input })
++    }
++
++    /// Drop the request's generated rows at its next round boundary.
++    pub fn crop(&self, request_id: HostRequestId) -> Result<(), RequestError> {
++        self.connection.send(HostMessage::Crop { request_id })
++    }
++
+     /// Make `bytes` of device memory free beside the model for the service's
+     /// measurement job: answered once the worker's expert bank has shrunk
+     /// to make it, with why it cannot, or released by
 diff --git a/inference/engine/src/worker/execution.rs b/inference/engine/src/worker/execution.rs
-index 5739bc9..fef76e6 100644
+index 5739bc9..d618f1c 100644
 --- a/inference/engine/src/worker/execution.rs
 +++ b/inference/engine/src/worker/execution.rs
-@@ -2727,6 +2727,15 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
+@@ -199,6 +199,22 @@ impl<F: ProgramFamily> Driven for ExecutionOwner<F> {
+                     Ok(WorkerReply::AdmissionRefused(unloaded(cause)))
+                 }
+             },
++            WorkerCommand::Append { request, input } => {
++                if let Execution::Serving(owner) | Execution::Draining(owner, _, _) =
++                    &mut self.execution
++                {
++                    owner.append(request, input);
++                }
++                Ok(WorkerReply::Acknowledged)
++            }
++            WorkerCommand::Crop { request } => {
++                if let Execution::Serving(owner) | Execution::Draining(owner, _, _) =
++                    &mut self.execution
++                {
++                    owner.crop(request);
++                }
++                Ok(WorkerReply::Acknowledged)
++            }
+             WorkerCommand::Stop { request } => {
+                 if let Execution::Serving(owner) | Execution::Draining(owner, _, _) =
+                     &mut self.execution
+@@ -2193,6 +2209,9 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
+ 
+     fn command(&mut self, command: WorkerCommand, _now: u64) -> Result<WorkerReply, String> {
+         match command {
++            WorkerCommand::Append { .. } | WorkerCommand::Crop { .. } => {
++                return Err("duplex append/crop is currently supported by the native executor only".into());
++            }
+             WorkerCommand::Admit(AdmitRequest {
+                 seed,
+                 input,
+@@ -2727,6 +2746,15 @@ impl<E: ShardedExecutorOps> Driven for ShardedExecutionOwner<E> {
                  && span.end > seq_pos
                  && !req.encoded_vision.contains_key(&span.identity)
              {
@@ -819,3 +1763,50 @@ index 5739bc9..fef76e6 100644
                  let Some(prepared) = req.input.vision().get(&span.identity) else {
                      vision_err = Some(format!(
                          "missing prepared vision input for span identity '{}'",
+diff --git a/inference/engine/src/worker/protocol.rs b/inference/engine/src/worker/protocol.rs
+index 44ef7bd..6e9397b 100644
+--- a/inference/engine/src/worker/protocol.rs
++++ b/inference/engine/src/worker/protocol.rs
+@@ -109,6 +109,12 @@ pub enum HostMessage {
+         request: MeasureRequest,
+     },
+     Admit(Admission),
++    /// Append conditioned rows to a live Plain request at its next round boundary.
++    Append {
++        request_id: HostRequestId,
++        input: PreparedModelInput,
++    },
++    Crop { request_id: HostRequestId },
+     /// The host's consumer drained `batches` output batches.
+     Credit {
+         request_id: HostRequestId,
+diff --git a/inference/engine/src/worker/session.rs b/inference/engine/src/worker/session.rs
+index 9d85921..732e0f5 100644
+--- a/inference/engine/src/worker/session.rs
++++ b/inference/engine/src/worker/session.rs
+@@ -304,6 +304,25 @@ impl Session {
+                 )))
+             }
+             HostMessage::Admit(admission) => self.admit(admission)?,
++            HostMessage::Append { request_id, input } => {
++                if let Some(HostRequest::Streaming { stream, .. }) = self.requests.get(&request_id) {
++                    match self.dispatch(WorkerCommand::Append {
++                        request: stream.request,
++                        input,
++                    }) {
++                        Ok(call) => self.unanswered.push(call),
++                        Err(error) => self.fail_stream(request_id, error)?,
++                    }
++                }
++            }
++            HostMessage::Crop { request_id } => {
++                if let Some(HostRequest::Streaming { stream, .. }) = self.requests.get(&request_id) {
++                    match self.dispatch(WorkerCommand::Crop { request: stream.request }) {
++                        Ok(call) => self.unanswered.push(call),
++                        Err(error) => self.fail_stream(request_id, error)?,
++                    }
++                }
++            }
+             HostMessage::Credit {
+                 request_id,
+                 batches,

@@ -10,14 +10,14 @@
 | | 現行（transformers） | Magnitude 経路 |
 |---|---|---|
 | 返答の生成 | Gemma 4 E4B bnb-4bit + MTP を in-process | fork した magnitude-engine（GGUF QAT、CUDA） |
-| 音声の入れ方 | 自分の KV キャッシュへ 480ms ごとに追記 | 音声を 5.76s 窓でエンコードし、**プロンプトへ行として注入して投げ直す** |
-| 巻き戻し | KV を crop | 下書きを捨てて投げ直す |
+| 音声の入れ方 | 自分の KV キャッシュへ 480ms ごとに追記 | 音声を 5.76s 窓でエンコードし、**同じリクエストの KV 末尾へ行として追記**（`live_kv = true`）。false なら行をプロンプトへ注入して投げ直す |
+| 巻き戻し | KV を crop | 同じリクエストの KV を `crop`（生成済み行だけ捨てる）。false なら下書きを捨てて投げ直す |
 | 訂正音声 | モデルターン内へ追記 | 同じ user ターンへ 2 つ目の音声ブロックとして置く |
 
 ## 1. fork を当てる
 
-差分の正本はこのリポジトリの `docs/magnitude-fork.patch`（821 行、`spikes/` 側の
-`s14_fork.patch` と同一内容）。上流は `3df816f`（CLI 0.3.42 と同日）です。
+差分の正本はこのリポジトリの `docs/magnitude-fork.patch`（1,812 行）。上流は `3df816f`
+（CLI 0.3.42 と同日）です。S15 の 821 行に、生成中の KV 追記・crop の API（S16）を足したものです。
 
 ```sh
 git clone https://github.com/magnitudedev/magnitude.git
@@ -26,19 +26,37 @@ git checkout 3df816f
 git apply /path/to/Roze-Duplex-Standalone/docs/magnitude-fork.patch
 ```
 
-差分が触るのは 6 ファイル＋`Cargo.lock` だけです。
+差分が触るのは 14 ファイル＋`Cargo.lock` と `inference/engine/cli/Cargo.toml` です。
 
 | ファイル | 変更 |
 |---|---|
-| `inference/engine/families/contracts/src/inputs.rs` | `HostFeatureRows`（外から渡す F32 行）と `PreparedModelInput::with_host_features` |
+| `inference/engine/families/contracts/src/{inputs,lib}.rs` | `HostFeatureRows`（外から渡す F32 行）と `PreparedModelInput::with_host_features` |
 | `inference/engine/src/host.rs` | `HostArtifacts::prepare_conditioned_input(tokens, [(range, rows)])` |
-| `inference/engine/executor/src/domain/ownership.rs` | host 行を `FeatureRef` として公開（エンコーダを呼ばない） |
-| `inference/engine/executor/src/domain/input.rs` | span の identity が host 行でもよい |
-| `inference/engine/src/worker/execution.rs` | シャード経路のオーバーレイ源にも host 行を入れる |
-| `inference/engine/cli/src/main.rs` | `POST /v1/spike/audio`（`<|audio|>` を N 行へ展開） |
+| `inference/engine/executor/src/domain/{ownership,input}.rs` | host 行を `FeatureRef` として公開、span の identity が host 行でもよい、`append_input` / `crop_state` |
+| `inference/engine/src/worker/{execution,session,client,protocol}.rs` | シャードのオーバーレイ源、`HostMessage::{Append,Crop}` の受け渡し |
+| `inference/engine/generation/src/{lib,controls}.rs` | `append_prompt` / `crop_generated`、出力 token の `epoch`、停止抑制の rebase |
+| `inference/engine/scheduler/src/{owner,protocol}.rs` | 追記・crop をラウンド境界で適用（`WorkerCommand::{Append,Crop}`） |
+| `inference/engine/cli/src/main.rs` | `POST /v1/spike/audio` と `/v1/spike/duplex/{start,poll,command}` |
 
 `/v1/spike/audio` はスパイク専用の口です（`input_audio` content part とエンジン内蔵
 エンコーダは未実装）。MVP は sidecar 方式なのでこの口で足ります。
+
+## 1.5 生成中の追記・crop（S16）
+
+`/v1/spike/duplex/*` は 1 リクエストを開いたまま、音声行の追記と巻き戻しを受ける口です。
+
+| メソッド | 本文 | 意味 |
+|---|---|---|
+| `POST /v1/spike/duplex/start` | `prompt` / `audio` / `max_tokens` / `ignore_eos` … | リクエストを開き `id` を返す |
+| `POST /v1/spike/duplex/poll` | `id` / `since` / `wait_ms` | 新しい出力（`tokens` / `epochs`）と完了を返す |
+| `POST /v1/spike/duplex/command` | `id` + `audio`/`before`/`after`、`crop`、`cancel`、`close` | KV 末尾へ追記、または生成行を捨てる |
+
+- 追記は**ラウンド境界**で適用されます。エンジンは受理だけを先に返し、生成は止めません。
+- 出力の各 token は `epoch` を持ちます。追記・crop のたびに増えるので、クライアントは
+  「旧 epoch の遅れて届いた token」を捨てられます（crop 直後の旧世代 token 対策）。
+- `crop` は生成済みの行だけを捨て、プロンプト（音声 span を含む）は残します。
+- 追記は **Plain・greedy・位置を持たない選択制御**（停止 token の抑制だけ）に限ります。
+  文法制約や reasoning budget 付きのリクエストは追記を受け付けず、クライアントは投げ直しへ落ちます。
 
 ## 2. ビルドする
 
@@ -92,6 +110,12 @@ python -m tools.magnitude_gate --scenario all --base http://127.0.0.1:17963 \
 # 240ms tick の予算（sidecar → 投げ直しの p50/p95）
 python spikes/s15_tick_budget.py --wav waves/s1/s01_a.wav --tick-ms 240
 
+# 同じ予算を追記経路で測る（resubmit と live を同じ実行で比較）
+python spikes/s16_tick_budget.py --wav waves/s1/s01_a.wav --tick-ms 240
+
+# 生成途中の訂正（crop あり / なし）と、追記の反映待ち
+python spikes/s16_duplex_probe.py --repeat 3 --wait-tokens 6 --decode
+
 # 10 シナリオの訂正反映
 python spikes/s15_magnitude_session.py --limit 10 --out spikes/out/s15_session.json
 ```
@@ -99,8 +123,13 @@ python spikes/s15_magnitude_session.py --limit 10 --out spikes/out/s15_session.j
 ## 既知の制約（MVP）
 
 - **数値一致は未達**。媒体行の per-layer 入力（PLE）が HF と別物（S14-7）。
-- 生成中の真の KV 追記はしない。tick の音声は**次の生成リクエストで投げ直して**反映する。
+- 生成中の KV 追記・crop は `live_kv = true`（既定）で使う。`false` にすると S15 の
+  投げ直し経路へ戻る。追記はラウンド境界なので、音声がモデルに届くまで最大 1 ラウンド待つ。
 - 文節の先読み再利用（`keep_speculative`）はしない（捨てるだけ）。
 - 短い返答では、生成の完了が再生開始より先になり、ATD は割り込みではなく
   「次のターン」として扱う（現行経路と同じ競合。S15 参照）。
-- 音声行の prefill はテキストの 5〜15 倍（S14-3）。tick 予算の主コストは sidecar と prefill。
+- tick 予算の主コストは **sidecar（5.76s 窓の音声塔）**。追記そのものは 6〜24 行で
+  p50 9ms 前後（行数にほぼ依存しない）。窓を短くすると行が変わる（S16 実測）ので、
+  窓の短縮は品質検証とセットでしか行わない。
+- 追記直後に届く旧 epoch の token はクライアントが捨てる。捨てないと下書きと訂正後の
+  答えが連結される（`crop` なしの実測）。
