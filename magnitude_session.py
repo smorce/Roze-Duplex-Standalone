@@ -701,16 +701,18 @@ class MagnitudeSession:
     def finish_model_turn(self, on_user_text=None):
         helper = _shared()
         text = helper.strip_tags(self.emitted, self.gestures).strip()
+        submitted = False
         if text:
             turn = {'user': self._text_user or None, 'assistant': text}
             with self.lock:
                 self.turns.append(turn)
             audio = self._audio_pcm
             if not turn['user'] and self.transcriber is not None and audio:
-                self.transcriber.submit(
-                    audio, lambda transcript: self._set_user_text(turn, transcript, on_user_text))
+                submitted = bool(self.transcriber.submit(
+                    audio, lambda transcript: self._set_user_text(turn, transcript, on_user_text)))
         self._compact()
         self.reset()
+        return submitted
 
     def _set_user_text(self, turn, transcript, on_user_text=None):
         with self.lock:

@@ -103,6 +103,9 @@ def summarize_turn(turn, width=40):
 FILLER_PREFIXES = ('うーん', 'うん', 'そうね', 'そうか', 'ええと', 'えっと', 'あの', 'その',
                    'じゃあ', 'それで', 'はい', 'ふふ', 'まあ', 'なるほど')
 
+# 文字起こしが空・失敗したときに、確保した吹き出しへ入れる文（行は消さない＝順序を崩さない）。
+CHAT_UNHEARD = '（聞き取れませんでした）'
+
 
 def is_substantive(text):
     """相づち・つなぎ言葉だけの文節かどうか（残しても読み上げを先延ばしするだけのもの）。"""
@@ -112,10 +115,20 @@ def is_substantive(text):
     return not any(core.startswith(prefix) for prefix in FILLER_PREFIXES)
 
 
-def chat_message(role, text, *, turn=0, reply=0, kind=''):
-    """操作画面のチャット欄へ出す 1 行（engine → server → ブラウザで同じ形を使う）。"""
-    return {'type': 'chat', 'role': role, 'text': text, 'turn': turn, 'reply': reply,
-            'kind': kind}
+def chat_message(role, text, *, turn=0, reply=0, kind='', chat_id=None, state=''):
+    """操作画面のチャット欄へ出す 1 行（engine → server → ブラウザで同じ形を使う）。
+
+    chat_id は、発話の検出時に確保した吹き出しを文字起こしで更新するための鍵。
+    state は 'listening'（聞き取り中）/ 'correcting'（訂正の聞き取り中）/ 'done'。
+    古い経路（テキスト入力・文節）は今までどおり鍵を付けない。
+    """
+    message = {'type': 'chat', 'role': role, 'text': text, 'turn': turn, 'reply': reply,
+               'kind': kind}
+    if chat_id:
+        message['id'] = chat_id
+    if state:
+        message['state'] = state
+    return message
 
 
 class TurnPolicy:
@@ -391,6 +404,14 @@ class TranscriptWorker:
             except queue.Empty:
                 continue
             path = None
+
+            def finish(text):
+                # 失敗しても表示側の「聞き取り中」を残さない（空文字で閉じる）。
+                try:
+                    callback(text)
+                except Exception:  # noqa: BLE001
+                    log.exception('transcript callback failed')
+
             try:
                 with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as handle:
                     path = handle.name
@@ -408,15 +429,17 @@ class TranscriptWorker:
                 out = subprocess.run(cmd, capture_output=True, timeout=self.timeout, env=env)
                 if out.returncode not in (0, 3):
                     self.errors.append(out.stderr.decode('utf-8', 'replace')[-200:])
+                    finish('')
                     continue
                 lines = out.stdout.decode('utf-8', 'replace').strip().splitlines()
                 text = lines[0].strip() if lines else ''
                 self.results += 1
                 log.info('transcript: %r', text[:80])
-                callback(text)
+                finish(text)
             except Exception as exc:  # noqa: BLE001  ASR の失敗で会話を止めない
                 self.errors.append('%s: %s' % (type(exc).__name__, exc))
                 log.warning('transcript failed: %s', exc)
+                finish('')
             finally:
                 if path is not None:
                     try:
@@ -497,10 +520,22 @@ class DuplexEngine:
         self.chat_turn = 0
         self.chat_reply = 0
         self.chat_corrected = False
+        # 発話の検出時点で確保した「あなた」の吹き出し。文字起こしが届いたら同じ id の中身を
+        # 更新する（後から挿し込まないので、返答より先に並び、吹き出しが跳ばない）。
+        self.chat_seq = 0
+        self.user_chat = None
+        self.correction_chat = None
+        self.open_chats = []
 
     # ---- 状態 ----
 
     def reset(self):
+        # 未確定の吹き出しは、遅れて届く文字起こしで復活させない（画面もクリアされる）。
+        for cell in self.open_chats:
+            cell['done'] = True
+        self.open_chats = []
+        self.user_chat = None
+        self.correction_chat = None
         self.mode = 'idle'
         self.playing = False
         self.playback_pending = False
@@ -593,6 +628,9 @@ class DuplexEngine:
         if self.playing or self.mode != 'idle':
             self.send({'type': 'interrupt', 'reason': 'text_input'})
             self.synth.cancel()
+        # 話しかけの途中でテキストへ切り替えたときも、待っている吹き出しは閉じる
+        # （そのまま残すと「聞き取り中」が消えない）。
+        self._fail_open_chats()
         # reset はモデルのテキスト履歴を保持し、進行中の音声 / KV cache だけを破棄する。
         self.reset()
         self.chat_turn += 1
@@ -709,6 +747,9 @@ class DuplexEngine:
     def _start_user_turn(self):
         self.chat_turn += 1
         self.chat_corrected = False
+        # 返答の生成より先に「あなた」の行を確保する。文字起こしは後から同じ行を更新する。
+        self.user_chat = self._open_chat('turn', self.chat_turn, self.chat_reply + 1)
+        self.correction_chat = None
         self.session.start_user_turn()
         # ATD が発話の始まりに気づく前の数百 ms も、マイクの tail から拾って先頭に入れる。
         self.tick_buf = self.mic_tail
@@ -786,9 +827,19 @@ class DuplexEngine:
         # 訂正の音声ブロックを開くとこの音声は消えるので、開く前に渡す。
         turn, reply = self.chat_turn, self.chat_reply
         interrupted = self.session.user_audio()
+        # 同じターンの確保済みの行に必ず戻す（二重の行を作らない）。
+        cell = (self.user_chat if self.user_chat is not None
+                and self.user_chat['turn'] == turn else None)
         if interrupted:
-            self.session.transcribe(
-                interrupted, lambda text: self.chat_user(text, 'turn', turn, reply))
+            callback = ((lambda text: self._update_chat(cell, text)) if cell is not None
+                        else (lambda text: self.chat_user(text, 'turn', turn, reply)))
+            if not self.session.transcribe(interrupted, callback) and cell is not None:
+                self._update_chat(cell, '')
+        elif cell is not None:
+            self._update_chat(cell, '')
+        # 訂正の発話も検出時点で「あなた（訂正）」の行を確保する（返答より先に並ぶ）。
+        if self.correction_chat is None or self.correction_chat['done']:
+            self.correction_chat = self._open_chat('correction', turn, self.chat_reply + 1)
         # 訂正の音声ブロックを先に開き、取っておいた先頭 2 秒をすぐ追記する。
         self.session.begin_correction()
         self._pipe_correction(force=True)
@@ -920,10 +971,16 @@ class DuplexEngine:
         # 戻りを待つので、番号は今の値を渡して遅れて届いても正しい位置へ入るようにする。
         self.chat_reply += 1
         self.chat_corrected = True
+        cell = self.correction_chat
+        self.correction_chat = None
         if correction:
             turn, reply = self.chat_turn, self.chat_reply
-            self.session.transcribe(
-                correction, lambda text: self.chat_user(text, 'correction', turn, reply))
+            callback = ((lambda text: self._update_chat(cell, text)) if cell is not None
+                        else (lambda text: self.chat_user(text, 'correction', turn, reply)))
+            if not self.session.transcribe(correction, callback) and cell is not None:
+                self._update_chat(cell, '')
+        elif cell is not None:
+            self._update_chat(cell, '')
         for clause in kept:
             self._emit_kept(clause)
         self.spec_wavs.clear()
@@ -1009,6 +1066,44 @@ class DuplexEngine:
         self.send(chat_message(role, text, turn=turn, reply=reply, kind=kind))
         return True
 
+    def _open_chat(self, kind, turn, reply):
+        """発話の検出時点で「あなた」の吹き出しを 1 つ確保する（中身は文字起こしで埋める）。"""
+        self.chat_seq += 1
+        cell = {'id': f'{kind}-{self.chat_seq}', 'kind': kind, 'turn': turn, 'reply': reply,
+                'done': False}
+        self.open_chats.append(cell)
+        self.send(chat_message('user', '', turn=turn, reply=reply, kind=kind,
+                               chat_id=cell['id'],
+                               state='correcting' if kind == 'correction' else 'listening'))
+        return cell
+
+    def _update_chat(self, cell, text):
+        """確保済みの吹き出しを、同じ位置（同じ id）のまま文字起こしで更新する。"""
+        if cell is None or cell['done']:
+            return False
+        cell['done'] = True
+        if cell in self.open_chats:
+            self.open_chats.remove(cell)
+        text = (text or '').strip() or CHAT_UNHEARD
+        self.send(chat_message('user', text, turn=cell['turn'], reply=cell['reply'],
+                               kind=cell['kind'], chat_id=cell['id'], state='done'))
+        return True
+
+    def _current_user_chat(self):
+        """今のターンで、まだ文字起こしを待っている「あなた」の吹き出し。"""
+        cell = self.user_chat
+        if cell is None or cell['done'] or cell['turn'] != self.chat_turn:
+            return None
+        return cell
+
+    def _fail_open_chats(self):
+        """待っている吹き出しを「聞き取れませんでした」で閉じる（順序はそのまま）。"""
+        for cell in list(self.open_chats):
+            self._update_chat(cell, '')
+        self.open_chats = []
+        self.user_chat = None
+        self.correction_chat = None
+
     def chat_user(self, text, kind='turn', turn=None, reply=None):
         """ユーザーの発話（文字起こし）。確定したターン・返答の番号を付けて送る。"""
         return self._chat('user', text, kind,
@@ -1021,11 +1116,22 @@ class DuplexEngine:
 
     def _settle_generation(self):
         turn, reply = self.chat_turn, self.chat_reply
+        cell = self._current_user_chat()
         # 訂正発話は先に「あなた（訂正）」として出している。同じ音声を二重に出さない。
-        on_user_text = (None if self.chat_corrected
-                        else lambda text: self.chat_user(text, 'turn', turn, reply))
+        if self.chat_corrected:
+            on_user_text = None
+            fallback = None
+        elif cell is not None:
+            on_user_text = lambda text: self._update_chat(cell, text)
+            fallback = cell
+        else:
+            on_user_text = lambda text: self.chat_user(text, 'turn', turn, reply)
+            fallback = None
         self.chat_corrected = False
-        self.session.finish_model_turn(on_user_text=on_user_text)
+        submitted = self.session.finish_model_turn(on_user_text=on_user_text)
+        if fallback is not None and not submitted:
+            # ASR に渡せなかった（応答が空・音声が無い・待ち行列が満杯）。行は残して閉じる。
+            self._update_chat(fallback, '')
         self.generation_done = True
         self.tick_buf = b''
         self.interjection_buf = b''
@@ -1862,14 +1968,15 @@ class GemmaSession:
 
     def finish_model_turn(self, on_user_text=None):
         text = strip_tags(self.emitted, self.gestures).strip()
+        submitted = False
         if text:
             turn = {'user': self._text_user or None, 'assistant': text}
             with self.lock:
                 self.turns.append(turn)
             audio = self._audio_pcm
             if not turn['user'] and self.transcriber is not None and audio:
-                self.transcriber.submit(
-                    audio, lambda transcript: self._set_user_text(turn, transcript, on_user_text))
+                submitted = bool(self.transcriber.submit(
+                    audio, lambda transcript: self._set_user_text(turn, transcript, on_user_text)))
         self._compact()
         # このターンの音声トークンは文字起こし（history）へ畳んだ。KV キャッシュを解放して
         # 次のターンへ持ち越さない（長時間でも cache が伸びない）。
@@ -1878,6 +1985,7 @@ class GemmaSession:
             self.torch.cuda.empty_cache()
         except Exception:  # noqa: BLE001
             pass
+        return submitted
 
     def _set_user_text(self, turn, transcript, on_user_text=None):
         with self.lock:

@@ -1,5 +1,6 @@
 """スタンドアロンの再生キューと割り込みのテスト。GPU・配信プラットフォームは使わない。"""
 import asyncio
+from contextlib import suppress
 
 import duplex_runtime
 from server import StandaloneHub, duplex_session
@@ -95,6 +96,31 @@ def test_user_clear_resets_engine_and_chat_but_interrupt_does_not_reset_chat():
         assert hub.runtime.resets == 1
         snapshot = next(message for message in ws.messages if message['type'] == 'speech_snapshot')
         assert snapshot['reset_chat'] is True
+    asyncio.run(main())
+
+
+def test_chat_relay_keeps_the_reserved_bubble_id_and_state():
+    """発話検出時に確保した行の id と状態を、そのままブラウザへ渡す。"""
+    async def main():
+        hub = make_hub()
+        ws = FakeSocket()
+        hub.clients.add(ws)
+        task = asyncio.create_task(hub._event_loop())
+        try:
+            hub.on_chat({'type': 'chat', 'role': 'user', 'text': '', 'turn': 2,
+                         'reply': 3, 'kind': 'correction', 'id': 'correction-4',
+                         'state': 'correcting'})
+            for _ in range(100):
+                if ws.messages:
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        assert ws.messages == [{
+            'type': 'duplex_chat', 'role': 'user', 'text': '', 'turn': 2, 'reply': 3,
+            'kind': 'correction', 'id': 'correction-4', 'state': 'correcting'}]
     asyncio.run(main())
 
 

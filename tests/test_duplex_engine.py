@@ -75,6 +75,7 @@ class FakeSession:
         self._snapshot = 0
         self.on_user_text = []
         self.transcribed = []
+        self.asr_submitted = True
 
     def reset(self):
         self.block_active = False
@@ -199,6 +200,7 @@ class FakeSession:
             self.on_user_text.append(on_user_text)
         self.generating = False
         self.finished = False
+        return bool(on_user_text is not None and self.asr_submitted)
 
     def transcribe(self, pcm, callback):
         self.transcribed.append((pcm, callback))
@@ -940,24 +942,66 @@ def test_reply_clauses_are_shown_in_the_chat_with_turn_and_reply_numbers():
     engine, atd, session, _, sent = build([OP.END], tokens=5)
     engine.feed_mic(chunk(5))              # end → 猶予 → 確定 → 生成
     assert (engine.chat_turn, engine.chat_reply) == (1, 1)
+    # 発話の検出時点で「あなた」の行が確保され、返答の文節はその後に並ぶ。
+    assert chat_messages(sent) == [
+        {'type': 'chat', 'role': 'user', 'text': '', 'turn': 1, 'reply': 1,
+         'kind': 'turn', 'id': 'turn-1', 'state': 'listening'}]
     engine.chat_reply_clause('うーん、')
     assert chat_messages(sent) == [
+        {'type': 'chat', 'role': 'user', 'text': '', 'turn': 1, 'reply': 1,
+         'kind': 'turn', 'id': 'turn-1', 'state': 'listening'},
         {'type': 'chat', 'role': 'assistant', 'text': 'うーん、', 'turn': 1, 'reply': 1,
          'kind': 'reply'}]
     # 空の文節は出さない（身ぶりタグだけの文節と同じ扱い）。
     engine.chat_reply_clause('   ')
-    assert len(chat_messages(sent)) == 1
+    assert len(chat_messages(sent)) == 2
 
 
-def test_user_transcript_is_shown_after_the_turn_is_settled():
-    """ターン確定後、ASR の文字起こしを同じターンのユーザー行として出す。"""
+def test_user_transcript_fills_the_bubble_reserved_at_speech_detection():
+    """ASR の文字起こしは、検出時に確保した同じ行（同じ id）の中身を更新する。"""
     engine, atd, session, _, sent = build([OP.END], tokens=1)
     engine.feed_mic(chunk(5))
     assert len(session.on_user_text) == 1      # finish_model_turn に表示先が渡る
     session.on_user_text[0]('もしもし、例えば。')
     assert chat_messages(sent) == [
+        {'type': 'chat', 'role': 'user', 'text': '', 'turn': 1, 'reply': 1,
+         'kind': 'turn', 'id': 'turn-1', 'state': 'listening'},
         {'type': 'chat', 'role': 'user', 'text': 'もしもし、例えば。', 'turn': 1, 'reply': 1,
-         'kind': 'turn'}]
+         'kind': 'turn', 'id': 'turn-1', 'state': 'done'}]
+
+
+def test_empty_transcript_keeps_the_bubble_and_says_it_was_unheard():
+    """文字起こしが空でも行は消さない（後ろの返答が上へ詰まらない）。"""
+    engine, atd, session, _, sent = build([OP.END], tokens=1)
+    engine.feed_mic(chunk(5))
+    session.on_user_text[0]('   ')
+    assert chat_messages(sent)[-1] == {
+        'type': 'chat', 'role': 'user', 'text': OP.CHAT_UNHEARD, 'turn': 1, 'reply': 1,
+        'kind': 'turn', 'id': 'turn-1', 'state': 'done'}
+
+
+def test_unsubmitted_asr_still_closes_the_reserved_bubble():
+    """ASR に渡せなかった（空の返答など）ときも、吹き出しを残したまま閉じる。"""
+    engine, atd, session, _, sent = build([OP.END], tokens=1)
+    session.asr_submitted = False
+    engine.feed_mic(chunk(5))
+    assert session.on_user_text and engine._current_user_chat() is None
+    assert chat_messages(sent)[-1] == {
+        'type': 'chat', 'role': 'user', 'text': OP.CHAT_UNHEARD, 'turn': 1, 'reply': 1,
+        'kind': 'turn', 'id': 'turn-1', 'state': 'done'}
+
+
+def test_text_input_closes_a_speech_bubble_that_is_still_waiting():
+    """話しかけの途中でテキストへ切り替えても、「聞き取り中」を残さない。"""
+    engine, atd, session, _, sent = build([OP.RESUMED], tokens=20)
+    engine.feed_mic(chunk(1))
+    assert chat_messages(sent)[0]['state'] == 'listening'
+    engine.submit_text('テキストで続ける。')
+    shown = chat_messages(sent)
+    assert [message['kind'] for message in shown] == ['turn', 'turn', 'text']
+    assert shown[1]['id'] == 'turn-1' and shown[1]['state'] == 'done'
+    assert shown[1]['text'] == OP.CHAT_UNHEARD
+    assert shown[2]['text'] == 'テキストで続ける。'
 
 
 def test_correction_speech_is_transcribed_and_shown_once():
@@ -973,12 +1017,18 @@ def test_correction_speech_is_transcribed_and_shown_once():
     assert engine.collecting is False
     # 1 件目は割り込まれた元の発話（履歴に残す）、2 件目が訂正発話。
     assert len(session.transcribed) == 2
+    # 訂正の発話も検出時点で確保済み（返答より先の位置）。
+    pending = [message for message in chat_messages(sent) if message.get('state')]
+    assert pending[-1] == {'type': 'chat', 'role': 'user', 'text': '', 'turn': 1,
+                           'reply': 2, 'kind': 'correction', 'id': 'correction-2',
+                           'state': 'correcting'}
     pcm_bytes, callback = session.transcribed[1]
     assert pcm_bytes
     callback('ごめん、五個で。')
     shown = chat_messages(sent)
-    assert {'type': 'chat', 'role': 'user', 'text': 'ごめん、五個で。', 'turn': 1, 'reply': 2,
-            'kind': 'correction'} in shown
+    assert shown[-1] == {'type': 'chat', 'role': 'user', 'text': 'ごめん、五個で。', 'turn': 1,
+                         'reply': 2, 'kind': 'correction', 'id': 'correction-2',
+                         'state': 'done'}
     # 答え直しの文節は reply=2 として並ぶ。
     engine.chat_reply_clause('五個に変えるわね。')
     assert chat_messages(sent)[-1]['reply'] == 2
@@ -999,9 +1049,15 @@ def test_interrupted_turn_is_shown_before_the_correction():
     pcm_bytes, callback = session.transcribed[0]
     assert pcm_bytes
     callback('りんごを三個お願いします。')
-    assert chat_messages(sent) == [
-        {'type': 'chat', 'role': 'user', 'text': 'りんごを三個お願いします。', 'turn': 1,
-         'reply': 1, 'kind': 'turn'}]
+    shown = chat_messages(sent)
+    # 元の発話の行（turn-1）は確保された位置のまま、中身だけ更新される。
+    assert shown[0] == {'type': 'chat', 'role': 'user', 'text': '', 'turn': 1, 'reply': 1,
+                        'kind': 'turn', 'id': 'turn-1', 'state': 'listening'}
+    assert shown[1] == {'type': 'chat', 'role': 'user', 'text': '', 'turn': 1, 'reply': 2,
+                        'kind': 'correction', 'id': 'correction-2', 'state': 'correcting'}
+    assert shown[-1] == {'type': 'chat', 'role': 'user',
+                         'text': 'りんごを三個お願いします。', 'turn': 1,
+                         'reply': 1, 'kind': 'turn', 'id': 'turn-1', 'state': 'done'}
 
 
 def test_kept_clause_is_shown_in_the_chat():

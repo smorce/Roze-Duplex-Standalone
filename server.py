@@ -102,14 +102,20 @@ class StandaloneHub:
                 elif kind == 'interrupt':
                     await self.interrupt(message.get('ack'))
                 else:
-                    await self.notify({
+                    payload = {
                         'type': 'duplex_chat',
                         'role': message.get('role') or '',
                         'text': str(message.get('text') or ''),
                         'turn': int(message.get('turn') or 0),
                         'reply': int(message.get('reply') or 0),
                         'kind': message.get('kind') or '',
-                    })
+                    }
+                    # 発話検出時に確保した吹き出しの id と状態は、そのままブラウザへ渡す。
+                    if message.get('id'):
+                        payload['id'] = str(message['id'])
+                    if message.get('state'):
+                        payload['state'] = str(message['state'])
+                    await self.notify(payload)
             except Exception:  # noqa: BLE001  文節 1 件の失敗で受信を止めない
                 log.exception('Standalone event failed: %s', kind)
 
