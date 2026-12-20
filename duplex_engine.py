@@ -460,6 +460,7 @@ class DuplexEngine:
         self.partial_draft_after_s = partial_draft_after_s
         self.mode = 'idle'          # idle / user / model
         self.playing = False
+        self.playback_pending = False
         self.generation_done = False
         self.chunk = 0
         self.atd_buf = b''
@@ -502,6 +503,7 @@ class DuplexEngine:
     def reset(self):
         self.mode = 'idle'
         self.playing = False
+        self.playback_pending = False
         self.generation_done = False
         self.chunk = 0
         self.atd_buf = b''
@@ -536,13 +538,16 @@ class DuplexEngine:
         playing = bool(playing)
         was_playing = self.playing
         self.playing = playing
+        if playing:
+            # 生成完了より再生開始が遅れても、ここまで generation_done を保持する。
+            self.playback_pending = False
         if playing and self.ack_playing and not self.ack_started:
             self.ack_started = True
         if was_playing and not playing and self.ack_playing:
             # 相づちの再生が終わった。ただし clear(False)→ack(True) の False では止めない。
             if self.ack_started or time.monotonic() - self.ack_since > 0.35:
                 self.ack_playing = False
-        if not self.playing and self.generation_done:
+        if not self.playing and self.generation_done and (was_playing or not self.playback_pending):
             self.generation_done = False
             self.mode = 'idle'
             self.tick_buf = b''
@@ -553,6 +558,10 @@ class DuplexEngine:
             self.provisional = False
             self.draft_active = False
             self.next_token_at = None
+
+    def note_reply_playback(self):
+        """返答文節を再生キューへ渡した。playing=True が来るまで割り込み可能に保つ。"""
+        self.playback_pending = True
 
     # ---- 入力 ----
 
@@ -606,10 +615,12 @@ class DuplexEngine:
         result = self.atd.step(step, playing=self.playing)
         event = getattr(result, 'decoded_token', None)
         if self.generation_done and event in (TAKEN, RESUMED, END, EAGER):
-            # 返答は出し終えたが音声がまだ鳴っている間の発話。再生を止めて次の発話へ移る。
-            if self.playing:
+            # 返答は出し終えたが、音声が鳴っている／再生待ちの間の発話。
+            # 短い返答では playing=True より生成完了が先になるため、両方を同じ割り込みとして扱う。
+            if self.playing or self.playback_pending:
                 self.send({'type': 'interrupt', 'reason': 'barge_in'})
                 self.synth.cancel()
+            self.playback_pending = False
             self.generation_done = False
             self._start_user_turn()
             mode = 'user'
@@ -713,6 +724,7 @@ class DuplexEngine:
         self.ack_text = ''
         self.next_token_at = None
         self.mode = 'user'
+        self.playback_pending = False
         self.generation_done = False
 
     def _finalize_user(self):
@@ -741,10 +753,14 @@ class DuplexEngine:
             self.ack_text = ack[0]
         self.send(message)
         self.synth.cancel()
+        self.playback_pending = False
         self.spec_wavs.clear()
         rollback = self.session.positions_since_snapshot() <= self.rollback_limit
         rolled = self.session.rollback() if rollback else False
-        self.session.abort_reply()
+        if not getattr(self.session, 'live_kv', False):
+            self.session.abort_reply()
+        # Magnitude live_kv は begin_correction が同じ request を保ったまま収集へ移る。
+        # ここで abort すると live が閉じ、provisional の状態遷移が投げ直しと混ざる。
         self.mode = 'model'
         self.generation_done = False
         self.tick_buf = b''
@@ -836,6 +852,14 @@ class DuplexEngine:
         self.correction_frozen = True
         self.partial_deadline = None
         self.session.provisional_finalize()
+        if not self.session.generating:
+            # live_kv は訂正 span が伸びる間、model ターンを閉じず生成も始めない。
+            # engine だけ provisional にすると、確定時の finalize_correction が抜ける。
+            self.correction_frozen = False
+            self.draft_active = False
+            self.next_token_at = None
+            log.info('provisional draft deferred until correction is final')
+            return
         self.draft_base = self.session.draft_base
         self.provisional = True
         self.draft_active = True
@@ -928,6 +952,7 @@ class DuplexEngine:
 
     def _emit_kept(self, clause):
         """影響が無いと判定した文節を、合成済みの WAV ごと再利用する。"""
+        self.note_reply_playback()
         self.chat_reply_clause(clause['spoken'])
         wav = self.spec_wavs.pop(clause['text'], None)
         if wav is not None:
@@ -1012,12 +1037,13 @@ class DuplexEngine:
         self.ack_playing = False
         self.ack_started = False
         self.next_token_at = None
-        if not self.playing:
+        if not self.playing and not self.playback_pending:
             self.generation_done = False
             self.mode = 'idle'
 
     def stats(self):
         return {'mode': self.mode, 'playing': self.playing, 'chunk': self.chunk,
+                'playback_pending': self.playback_pending,
                 'grace_cancelled': self.policy.grace_cancelled, 'barge_ins': self.policy.barge_ins,
                 'backchannels': self.policy.backchannels, 'echo_dropped_bytes': self.echo_dropped,
                 'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
@@ -2089,10 +2115,24 @@ def main():
     os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
     config_path = Path(args.config)
     root = config_path.resolve().parent
-    config = tomllib.loads(config_path.read_text(encoding='utf-8')).get('duplex', {})
+    full = tomllib.loads(config_path.read_text(encoding='utf-8'))
+    config = full.get('duplex', {})
+    magnitude_config = full.get('magnitude', {})
+    llm = str(config.get('llm', 'transformers')).strip().lower()
+    if llm not in ('transformers', 'magnitude'):
+        raise SystemExit('[duplex] llm は "transformers" か "magnitude" を指定してください: %r' % llm)
 
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    check_free_vram(float(config.get('min_free_vram_gib', 20)))
+    magnitude_base_url = str(magnitude_config.get('base_url', 'http://127.0.0.1:10101'))
+    if llm == 'magnitude':
+        from magnitude_session import check_magnitude_ready
+        try:
+            check_magnitude_ready(magnitude_base_url)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from None
+    # Magnitude 経路は engine 側が 6GB ほどなので、必要な空きも小さくてよい。
+    default_free = 10 if llm == 'magnitude' else 20
+    check_free_vram(float(config.get('min_free_vram_gib', default_free)))
 
     host = args.host or config.get('engine_host', '127.0.0.1')
     port = args.port or int(config.get('engine_port', 17965))
@@ -2131,7 +2171,9 @@ def main():
 
     def on_clause(text):
         spoken = strip_tags(text, session.gestures)
+        engine.note_reply_playback()
         synth.commit(spoken, text)
+        log.info('reply clause committed: %r', spoken[:80])
         # 操作画面のチャット欄へ、読み上げる文節をそのまま 1 行ずつ出す。
         engine.chat_reply_clause(spoken)
 
@@ -2147,15 +2189,38 @@ def main():
             asr_model, device=config.get('asr_device', 'cpu'),
             threads=int(config.get('asr_threads', 4)))
 
-    session = GemmaSession(gemma_dir,
-                           max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
-                           history_turns=int(config.get('history_turns', 4)),
-                           transcriber=transcriber, on_spec_clause=on_spec_clause,
-                           summary_max_chars=int(config.get('summary_max_chars', 400)),
-                           mtp_enabled=bool(config.get('mtp_enabled', True)),
-                           mtp_assistant_dir=assistant_dir,
-                           mtp_k=int(config.get('mtp_k', 2)))
-    log.info('Gemma loaded in %.1fs', time.time() - t0)
+    sidecar = None
+    if llm == 'magnitude':
+        from magnitude_session import MagnitudeAudio, MagnitudeSession
+        sidecar = MagnitudeAudio(
+            resolve(magnitude_config.get('sidecar_python') or sys.executable),
+            str(Path(__file__).resolve().parent / 'magnitude_audio.py'),
+            resolve(magnitude_config.get('model_dir') or gemma_dir),
+            device=str(magnitude_config.get('device', args.device)))
+        session = MagnitudeSession(
+            resolve(magnitude_config.get('tokenizer_dir') or gemma_dir), sidecar,
+            base_url=magnitude_base_url,
+            max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
+            history_turns=int(config.get('history_turns', 4)), transcriber=transcriber,
+            summary_max_chars=int(config.get('summary_max_chars', 400)),
+            round_tokens=int(magnitude_config.get('round_tokens', 12)),
+            temperature=float(magnitude_config.get('temperature', 0.0)),
+            seed=int(magnitude_config.get('seed', 42)),
+            request_timeout=float(magnitude_config.get('request_timeout', 180.0)),
+            context_tokens=int(magnitude_config.get('context_tokens', 8192)),
+            live_kv=bool(magnitude_config.get('live_kv', True)))
+        log.info('Magnitude session ready in %.1fs (%s, live_kv=%s)',
+                 time.time() - t0, session.base_url, session.live_kv)
+    else:
+        session = GemmaSession(gemma_dir,
+                               max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
+                               history_turns=int(config.get('history_turns', 4)),
+                               transcriber=transcriber, on_spec_clause=on_spec_clause,
+                               summary_max_chars=int(config.get('summary_max_chars', 400)),
+                               mtp_enabled=bool(config.get('mtp_enabled', True)),
+                               mtp_assistant_dir=assistant_dir,
+                               mtp_k=int(config.get('mtp_k', 2)))
+        log.info('Gemma loaded in %.1fs', time.time() - t0)
 
     engine = DuplexEngine(atd, session, synth, lambda message: server.send(message),
                           grace_chunks=int(config.get('grace_chunks', 4)),
@@ -2179,12 +2244,16 @@ def main():
     log.info('speech worker ready in %.1fs (ack %d phrases in %.1fs)',
              synth.startup_s, len(synth.ack_wavs), synth.ack_startup_s or 0.0)
 
+    torch = getattr(session, 'torch', None)
     hello = lambda: {'type': 'ready', 'speech_startup_s': synth.startup_s,
                      'ack_phrases': len(synth.ack_wavs),
-                     'vram_gb': round(session.torch.cuda.memory_allocated() / 1e9, 3),
-                     'mtp_enabled': session.mtp_enabled, 'mtp_active': session.mtp_active,
-                     'mtp_k': session.mtp_k,
-                     'mtp_fallback_reason': session.mtp_fallback_reason,
+                     'backend': 'magnitude' if llm == 'magnitude' else 'transformers',
+                     'vram_gb': (round(torch.cuda.memory_allocated() / 1e9, 3)
+                                 if torch is not None else None),
+                     'mtp_enabled': getattr(session, 'mtp_enabled', False),
+                     'mtp_active': getattr(session, 'mtp_active', False),
+                     'mtp_k': getattr(session, 'mtp_k', None),
+                     'mtp_fallback_reason': getattr(session, 'mtp_fallback_reason', None),
                      'sample_rate': SR}
     server = EngineServer(engine, hello, host, port)
     try:
@@ -2195,6 +2264,8 @@ def main():
         synth.close()
         if transcriber is not None:
             transcriber.close()
+        if sidecar is not None:
+            sidecar.close()
 
 
 if __name__ == '__main__':
