@@ -182,14 +182,17 @@ class TurnPolicy:
 
 
 class ClauseSynthesizer:
-    """speech.cpp の常駐 worker で文節を合成する（再生はしない。送るのは WAV だけ）。"""
+    """speech.cpp / irodori-cpu の常駐 worker で文節を合成する（送るのは WAV だけ）。"""
 
     def __init__(self, binary, model, device='gpu', steps=24, reference=None, seed=42,
-                 threads=14, on_message=None, ack_phrases=None):
+                 threads=14, on_message=None, ack_phrases=None, backend='speech',
+                 codec_decoder=None):
         self.binary = os.path.expanduser(binary)
         self.model = model
+        self.backend = backend
         self.device = device
         self.steps = steps
+        self.codec_decoder = codec_decoder
         self.reference = os.path.expanduser(reference) if reference else None
         self.seed = seed
         self.threads = threads
@@ -211,14 +214,20 @@ class ClauseSynthesizer:
         self.thread = threading.Thread(target=self._synth_loop, daemon=True)
 
     def start(self):
-        cmd = [self.binary, 'worker', self.model, '--device', self.device,
+        cmd = [self.binary, 'worker', self.model,
                '--seed', str(self.seed), '--steps', str(self.steps)]
+        if self.backend == 'speech':
+            cmd += ['--device', self.device]
+        elif self.backend != 'irodori-cpu':
+            raise ValueError('unknown TTS backend: %r' % self.backend)
         if self.reference:
             cmd += ['--add-voice', 'reference=' + self.reference, '--voice', 'reference']
         else:
             cmd += ['--voice', 'none']
-        if self.device == 'cpu':
+        if self.backend == 'irodori-cpu' or self.device == 'cpu':
             cmd += ['--threads', str(self.threads)]
+        if self.codec_decoder:
+            cmd += ['--codec-decoder', self.codec_decoder]
         t0 = time.perf_counter()
         self.worker = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
@@ -453,6 +462,402 @@ class TranscriptWorker:
         self.thread.join(timeout=2)
 
 
+class StreamingTranscriber:
+    """発話の途中経過（partial）を出しながら、確定文を返す ASR（speech.cpp 0.20.0 の Haas-ja-v1.5）。
+
+    `speech asr MODEL - --vad silero-vad --format json` を常駐させ、stdin へ 16kHz PCM を流す。
+    OpenAI Realtime 形式のイベント（speech_started / transcription.delta / transcription.completed）
+    を読み、発話中のテキストを `on_partial(cell, text)` で逐次知らせる。確定文は、従来の
+    `TranscriptWorker` と同じ `submit(pcm, callback)` で返す（セッション側の呼び方は変えない）。
+
+    音声は「ユーザーの発話中」だけ流す。ATD のターン確定時に 0.6 秒の無音を足して VAD の
+    region を閉じるので、region は ATD のターン（訂正を含む）と 1 対 1 以上で対応する。
+    返答中は何も流さないため、CPU は生成・tick と競合しない。ASR が落ちても会話は止めず、
+    確定文は空（画面は「聞き取れませんでした」）になる。
+    """
+
+    TAIL_SILENCE_S = 0.6       # ターン終端で流す無音（VAD の min_silence 100ms + 余裕）
+    SETTLE_S = 1.6             # 確定文を待つ上限。過ぎたら途中経過のまま返す。
+    QUIET_S = 0.15             # 閉じた直後は、届いている途中のイベントを先に処理させる。
+    MAX_BACKLOG_S = 10.0       # 書き込み待ちの音声。溢れたら新しい分を捨てる。
+    MAX_TURNS = 8              # 未返却のターン保持数（取りこぼしの保険）
+
+    def __init__(self, binary, model, *, vad='silero-vad', device='cpu', threads=4,
+                 chunk_ms=160, right_context_ms=640, transcript_mode='intended',
+                 settle_s=SETTLE_S, silence_s=TAIL_SILENCE_S, child=None):
+        self.binary = os.path.expanduser(binary)
+        self.model = model
+        self.vad = vad
+        self.device = device
+        self.threads = threads
+        self.chunk_ms = chunk_ms
+        self.right_context_ms = right_context_ms
+        self.transcript_mode = transcript_mode
+        self.settle_s = settle_s
+        self.silence_s = silence_s
+        self.on_partial = None       # (cell, text) -> None
+        self.lock = threading.Lock()
+        self.write_q = queue.Queue()
+        self.backlog = 0
+        self.turns = []
+        self.done_items = set()
+        self.turn_seq = 0
+        self.active = None
+        self.position = 0            # stdin へ流した PCM のサンプル数
+        self.alive = child is not None
+        self.stop = False
+        self.errors = []
+        self.partials = 0
+        self.finals = 0
+        self.dropped = 0
+        self.restarts = 0
+        self.child = child
+        self.reader = None
+        self.writer = None
+        if child is None:
+            self._spawn()
+        else:
+            self._start_threads()
+
+    # ---- 起動・停止 ----
+
+    def _command(self):
+        cmd = [self.binary, 'asr', self.model, '-', '--vad', self.vad, '--format', 'json',
+               '--rate', str(SR), '--chunk-size-ms', str(self.chunk_ms),
+               '--right-context-ms', str(self.right_context_ms),
+               '--transcript-mode', self.transcript_mode, '--device', self.device]
+        if self.device == 'cpu':
+            cmd += ['--threads', str(self.threads)]
+        return cmd
+
+    def _spawn(self):
+        env = dict(os.environ, HF_HUB_DISABLE_IMPLICIT_TOKEN='1')
+        t0 = time.perf_counter()
+        self.child = subprocess.Popen(self._command(), stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.alive = True
+        self.started_at = time.perf_counter()
+        if self.reader is None:
+            self._start_threads()
+        else:
+            # writer / timer は既存のものを再利用する。再起動のたびに stdin へ書く
+            # スレッドが増えると、同じ PCM を二重に書く可能性がある。
+            self.reader = threading.Thread(target=self._read_loop, daemon=True)
+            self.reader.start()
+        log.info('streaming ASR started in %.2fs (%s, %s, %d ms chunks)',
+                 self.started_at - t0, self.model, self.device, self.chunk_ms)
+
+    def _start_threads(self):
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.writer = threading.Thread(target=self._write_loop, daemon=True)
+        self.timer = threading.Thread(target=self._timer_loop, daemon=True)
+        self.reader.start()
+        self.writer.start()
+        self.timer.start()
+
+    def _restart(self):
+        """落ちた常駐を 1 回だけ起こし直す（3 回で諦め、以後は ASR 無しで会話を続ける）。"""
+        if self.restarts >= 3 or self.stop:
+            return False
+        self.restarts += 1
+        try:
+            self._spawn()
+        except Exception as exc:  # noqa: BLE001
+            self.errors.append('%s: %s' % (type(exc).__name__, exc))
+            self.alive = False
+            return False
+        log.warning('streaming ASR restarted (%d)', self.restarts)
+        return True
+
+    def close(self):
+        self.stop = True
+        proc = self.child
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        with self.lock:
+            turns = self.turns
+            self.turns = []
+        for turn in turns:
+            if turn['callback'] is not None:
+                self._deliver(turn)
+
+    # ---- 入力 ----
+
+    def begin_turn(self, cell=None):
+        """ユーザーの発話が始まった。途中経過の行き先（cell）を決めて区間を開く。"""
+        with self.lock:
+            if not self.alive and not self._restart():
+                return
+            if self.active is not None and not self.active['closed']:
+                self._close_turn(self.active)
+            self.turn_seq += 1
+            turn = {'id': self.turn_seq,
+                    'start_ms': self.position * 1000 // SR, 'text': '', 'final': '',
+                    'closed': False, 'closed_at': None, 'callback': None,
+                    'submitted_at': None, 'delivered': False, 'cell': cell, 'items': set()}
+            self.turns.append(turn)
+            self.active = turn
+            while len(self.turns) > self.MAX_TURNS:
+                old = self.turns.pop(0)
+                if old['callback'] is not None and not old['delivered']:
+                    self._deliver(old)
+
+    def feed(self, pcm):
+        """発話中の PCM を流す（16kHz mono Int16LE）。発話の外では何もしない。"""
+        if not pcm:
+            return
+        with self.lock:
+            turn = self.active
+            if not self.alive or turn is None or turn['closed']:
+                return
+            self.position += len(pcm) // 2
+        self._enqueue(pcm)
+
+    def end_turn(self):
+        """発話が終わった。無音を足して VAD の region を閉じ、確定を待つ。"""
+        with self.lock:
+            if self.active is None:
+                return
+            turn = self.active
+            self._close_turn(turn)
+        self._enqueue(b'\x00\x00' * int(SR * self.silence_s))
+
+    def _close_turn(self, turn):
+        if turn['closed']:
+            return
+        turn['closed'] = True
+        turn['closed_at'] = time.monotonic()
+        if self.active is turn:
+            self.active = None
+        self.position += int(SR * self.silence_s)
+
+    def _enqueue(self, pcm):
+        with self.lock:
+            if self.backlog + len(pcm) > int(self.MAX_BACKLOG_S * SR) * 2:
+                self.dropped += len(pcm)
+                return
+            self.backlog += len(pcm)
+        self.write_q.put(pcm)
+
+    def _write_loop(self):
+        while not self.stop:
+            try:
+                pcm = self.write_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            proc = self.child
+            try:
+                if proc is not None and proc.poll() is None:
+                    proc.stdin.write(pcm)
+                    proc.stdin.flush()
+            except Exception as exc:  # noqa: BLE001  ASR の失敗で会話を止めない
+                self.errors.append('%s: %s' % (type(exc).__name__, exc))
+            finally:
+                with self.lock:
+                    self.backlog -= len(pcm)
+                self.write_q.task_done()
+
+    # ---- イベント ----
+
+    def _read_loop(self):
+        proc = self.child
+        stream = proc.stdout
+        for line in stream:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line.decode('utf-8', 'replace'))
+            except ValueError:
+                continue
+            try:
+                self._on_event(message)
+            except Exception:  # noqa: BLE001
+                log.exception('streaming ASR event failed')
+        if not self.stop:
+            self.alive = False
+            log.warning('streaming ASR stopped; conversation continues without partials')
+            self._fail_pending()
+
+    def _fail_pending(self):
+        with self.lock:
+            turns = list(self.turns)
+            self.turns = []
+            self.active = None
+        for turn in turns:
+            if turn['callback'] is not None and not turn['delivered']:
+                self._deliver(turn)
+
+    def _on_event(self, message):
+        kind = message.get('type')
+        item = message.get('item_id')
+        if kind == 'input_audio_buffer.speech_started':
+            self._on_started(item, int(message.get('audio_start_ms') or 0))
+        elif kind == 'conversation.item.input_audio_transcription.delta':
+            self._on_delta(item, str(message.get('delta') or ''))
+        elif kind == 'conversation.item.input_audio_transcription.completed':
+            self._on_completed(item, str(message.get('transcript') or ''))
+        elif kind == 'conversation.item.input_audio_transcription.failed':
+            self._on_completed(item, '')
+
+    def _turn_for_start(self, start_ms):
+        """その region が始まった時点で開いていたターンへ割り当てる。"""
+        with self.lock:
+            best = None
+            for turn in self.turns:
+                if turn['start_ms'] <= start_ms:
+                    best = turn
+            return best or self.active or (self.turns[-1] if self.turns else None)
+
+    def _on_started(self, item, start_ms):
+        turn = self._turn_for_start(start_ms)
+        if turn is None:
+            return
+        with self.lock:
+            turn['items'].add(item)
+
+    def _on_delta(self, item, delta):
+        if not delta:
+            return
+        with self.lock:
+            if item in self.done_items:
+                return
+            turn = self._find_item(item)
+            if turn is None or turn['delivered']:
+                return
+            turn['text'] += delta
+            text = turn['text']
+            cell = turn['cell']
+            self.partials += 1
+        if self.on_partial is not None and text:
+            try:
+                self.on_partial(cell, text)
+            except Exception:  # noqa: BLE001
+                log.exception('partial callback failed')
+
+    def _on_completed(self, item, transcript):
+        with self.lock:
+            turn = self._find_item(item)
+            if turn is None:
+                return
+            turn['items'].discard(item)
+            self.done_items.add(item)
+            if len(self.done_items) > 256:
+                self.done_items.clear()
+            if transcript:
+                turn['final'] += transcript
+                turn['text'] = turn['final']
+            self.finals += 1
+            ready = turn['closed'] and not turn['items']
+            text = turn['text']
+            cell = turn['cell']
+            show = bool(text) and not turn['delivered']
+        if ready:
+            self._settle(turn)
+        elif show and self.on_partial is not None:
+            # 区切れた文は句読点まで確定した文で見せる（次の region の途中経過へ続く）。
+            try:
+                self.on_partial(cell, text)
+            except Exception:  # noqa: BLE001
+                log.exception('partial callback failed')
+
+    def _find_item(self, item):
+        for turn in reversed(self.turns):
+            if item in turn['items']:
+                return turn
+        # speech_started を取り逃した（または別の region）ときは、開いているターンへ入れる。
+        if self.active is not None:
+            self.active['items'].add(item)
+            return self.active
+        if self.turns:
+            self.turns[-1]['items'].add(item)
+            return self.turns[-1]
+        return None
+
+    # ---- 確定 ----
+
+    def submit(self, pcm, callback):
+        """確定文を 1 ターンぶん受け取る（TranscriptWorker と同じ呼び方）。"""
+        with self.lock:
+            turn = next((t for t in self.turns if t['callback'] is None), None)
+            if turn is None:
+                turn = self.active or (self.turns[-1] if self.turns else None)
+            if turn is None:
+                self._call(callback, '')
+                return True
+            if turn['callback'] is None:
+                turn['callback'] = callback
+                turn['submitted_at'] = time.monotonic()
+            # region が閉じていれば確定済み。まだなら、閉じたときかタイマーの期限で返す。
+            quiet = turn['closed_at'] is not None and (time.monotonic() - turn['closed_at']
+                                                       >= self.QUIET_S)
+            ready = turn['closed'] and not turn['items'] and quiet
+        if ready:
+            self._settle(turn)
+        return True
+
+    def _settle(self, turn):
+        with self.lock:
+            if turn['delivered'] or turn['callback'] is None:
+                return
+            turn['delivered'] = True
+            if turn in self.turns:
+                self.turns.remove(turn)
+        self._deliver(turn)
+
+    def _deliver(self, turn):
+        text = (turn['final'] or turn['text'] or '').strip()
+        turn['delivered'] = True
+        log.info('transcript (stream, %s): %r',
+                 'final' if turn['final'] else 'partial', text[:80])
+        self._call(turn['callback'], text)
+
+    def _call(self, callback, text):
+        if callback is None:
+            return
+        try:
+            callback(text)
+        except Exception:  # noqa: BLE001
+            log.exception('transcript callback failed')
+
+    def _timer_loop(self):
+        while not self.stop:
+            time.sleep(0.1)
+            now = time.monotonic()
+            expired = []
+            with self.lock:
+                for turn in list(self.turns):
+                    if turn['callback'] is None or turn['delivered']:
+                        continue
+                    since = turn['closed_at'] if turn['closed'] else turn['submitted_at']
+                    if since is not None and now - since >= self.settle_s:
+                        expired.append(turn)
+            for turn in expired:
+                self._settle(turn)
+
+    def drop_turns(self):
+        """画面をクリアした／別のターンへ切り替えた。未返却のターンを捨てる。"""
+        with self.lock:
+            self.turns = []
+            self.active = None
+
+    def stats(self):
+        with self.lock:
+            return {'asr_stream': True, 'partials': self.partials, 'finals': self.finals,
+                    'asr_dropped_bytes': self.dropped, 'asr_restarts': self.restarts,
+                    'asr_open_turns': len(self.turns), 'asr_alive': self.alive}
+
+
 class DuplexEngine:
     """ATD の判定と Gemma の追記・生成をつなぐ。音声モデルは差し替えられる（単体テスト用）。"""
 
@@ -460,11 +865,13 @@ class DuplexEngine:
                  tokens_per_second=6.25, draft_tokens_per_second=16.0,
                  mic_gate_while_playing=False, rollback_limit=320, ack_enabled=True,
                  keep_clause_min_logprob=-0.9, keep_clauses=4,
-                 provisional_grace_chunks=2, partial_draft_after_s=1.5):
+                 provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None):
         self.atd = atd
         self.session = session
         self.synth = synth
         self.send = send
+        # 発話中の途中経過を出す ASR（None なら従来どおり確定時に一括で文字起こし）。
+        self.asr_stream = asr_stream
         self.policy = TurnPolicy(grace_chunks)
         self.tick_samples = tick_samples
         # 生成の速さ。日本語の音声は 4〜7 token/s 程度なので、それに合わせる。
@@ -490,6 +897,9 @@ class DuplexEngine:
         self.fed = 0
         self.tick_buf = b''
         self.mic_tail = b''
+        # ターンが終わってから次が始まるまでのマイク。発話の先頭を取りこぼさないよう、
+        # 次のターンの ASR へ頭出しとして流す（前のターンの音は含めない）。
+        self.asr_tail = b''
         self.interjection_buf = b''
         self.collecting = False
         self.correction_buf = b''
@@ -545,6 +955,7 @@ class DuplexEngine:
         self.fed = 0
         self.tick_buf = b''
         self.mic_tail = b''
+        self.asr_tail = b''
         self.interjection_buf = b''
         self.collecting = False
         self.correction_buf = b''
@@ -568,6 +979,9 @@ class DuplexEngine:
         self.policy.reset()
         self.session.reset()
         self.atd.reset()
+        if self.asr_stream is not None:
+            # 画面もクリアされるので、未返却の途中経過は捨てる（次のターンへ持ち越さない）。
+            self.asr_stream.drop_turns()
 
     def set_playing(self, playing):
         playing = bool(playing)
@@ -649,6 +1063,11 @@ class DuplexEngine:
         # 発話の始まりを取りこぼさないよう、直近 1.28s を保持しておく。
         self.mic_tail = (self.mic_tail + pcm)[-int(1.28 * SR) * 2:]
 
+    def _keep_asr_tail(self, step):
+        # ASR へ流さなかった chunk だけを次の発話の頭出しに使う。feed_mic 全体を
+        # ここへ足すと、確定した発話の末尾や、ASR へ流し済みの音を重複させる。
+        self.asr_tail = (self.asr_tail + step)[-int(1.28 * SR) * 2:]
+
     def _step_atd(self, step):
         result = self.atd.step(step, playing=self.playing)
         event = getattr(result, 'decoded_token', None)
@@ -688,13 +1107,18 @@ class DuplexEngine:
             self._add_correction_audio(step)
         elif self.mode == 'user':
             self.tick_buf += step
+            if self.asr_stream is not None:
+                # ATD と同じ音声を、そのままストリーミング ASR へ流す（途中経過のため）。
+                self.asr_stream.feed(step)
         elif (self.mode == 'model' and not self.generation_done
               and self.session.generating and event != BACKCHANNEL):
             # 返答中のマイクは、割り込み（taken）が来たときの訂正の先頭として
             # 直近 2 秒だけ保持する。生成中の音声ブロックには入れない。
             self.interjection_buf = (self.interjection_buf + step)[-int(2.0 * SR) * 2:]
+            self._keep_asr_tail(step)
         else:
             self.tick_buf = b''
+            self._keep_asr_tail(step)
         if self.mode == 'user' and self.policy.due(self.chunk):
             self._finalize_user()
         self.chunk += 1
@@ -711,6 +1135,8 @@ class DuplexEngine:
             return
         self.correction_buf += step
         self.correction_pending += step
+        if self.asr_stream is not None:
+            self.asr_stream.feed(step)
         if not self.correction_frozen:
             self._pipe_correction()
 
@@ -749,6 +1175,7 @@ class DuplexEngine:
         self.chat_corrected = False
         # 返答の生成より先に「あなた」の行を確保する。文字起こしは後から同じ行を更新する。
         self.user_chat = self._open_chat('turn', self.chat_turn, self.chat_reply + 1)
+        self._start_asr_turn(self.user_chat)
         self.correction_chat = None
         self.session.start_user_turn()
         # ATD が発話の始まりに気づく前の数百 ms も、マイクの tail から拾って先頭に入れる。
@@ -769,6 +1196,7 @@ class DuplexEngine:
         self.generation_done = False
 
     def _finalize_user(self):
+        self._end_asr_turn()
         self.chat_reply += 1
         self.session.finalize_user()
         self.mode = 'model'
@@ -840,6 +1268,12 @@ class DuplexEngine:
         # 訂正の発話も検出時点で「あなた（訂正）」の行を確保する（返答より先に並ぶ）。
         if self.correction_chat is None or self.correction_chat['done']:
             self.correction_chat = self._open_chat('correction', turn, self.chat_reply + 1)
+        # 割り込みの先頭（taken より前の 2 秒）も同じ発話として ASR へ流す。
+        # 訂正は correction_buf が自分のプリロールを持つ。通常ターン用の tail を
+        # 足すと、直前の発話と同じ chunk が二重に入る。
+        self._start_asr_turn(self.correction_chat, preroll=False)
+        if self.asr_stream is not None and self.correction_buf:
+            self.asr_stream.feed(self.correction_buf)
         # 訂正の音声ブロックを先に開き、取っておいた先頭 2 秒をすぐ追記する。
         self.session.begin_correction()
         self._pipe_correction(force=True)
@@ -933,6 +1367,7 @@ class DuplexEngine:
         log.info('provisional draft cancelled (resumed); audio kept')
 
     def _finish_correction(self):
+        self._end_asr_turn()
         correction = self.correction_buf
         pending = self.correction_pending
         self.correction_pending = b''
@@ -1089,6 +1524,36 @@ class DuplexEngine:
                                kind=cell['kind'], chat_id=cell['id'], state='done'))
         return True
 
+    def _chat_partial(self, cell, text):
+        """発話の途中経過を、確保済みの同じ行へ入れる（行は閉じない＝確定で置き換わる）。"""
+        if cell is None or cell['done']:
+            return False
+        text = (text or '').strip()
+        if not text:
+            return False
+        self.send(chat_message('user', text, turn=cell['turn'], reply=cell['reply'],
+                               kind=cell['kind'], chat_id=cell['id'], state='partial'))
+        return True
+
+    def on_asr_partial(self, cell, text):
+        """StreamingTranscriber から届く途中経過（別スレッド）。"""
+        self._chat_partial(cell, text)
+
+    def _start_asr_turn(self, cell, preroll=True):
+        if self.asr_stream is None:
+            return
+        self.asr_stream.begin_turn(cell)
+        tail, self.asr_tail = self.asr_tail, b''
+        if preroll and tail:
+            # ATD が発話の始まりに気づく前の分を、頭出しとして流す。
+            self.asr_stream.feed(tail)
+
+    def _end_asr_turn(self):
+        if self.asr_stream is None:
+            return
+        self.asr_stream.end_turn()
+        self.asr_tail = b''
+
     def _current_user_chat(self):
         """今のターンで、まだ文字起こしを待っている「あなた」の吹き出し。"""
         cell = self.user_chat
@@ -1155,6 +1620,7 @@ class DuplexEngine:
                 'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
                 'provisional': self.provisional,
                 'kept_clauses': self.kept_clauses,
+                **(self.asr_stream.stats() if self.asr_stream is not None else {}),
                 **getattr(self.session, 'stats', lambda: {})()}
 
 
@@ -2255,27 +2721,36 @@ def main():
     gemma_dir = resolve(config.get('gemma_dir', 'models/gemma-4-E4B-it'))
     assistant_dir = resolve(config.get('mtp_assistant_dir', 'models/gemma-4-E4B-it-assistant'))
     speech_binary = resolve(config.get('speech_binary', '~/GPU/EvenHub-app/speech.cpp/build/speech'))
+    tts_backend = str(config.get('tts_backend', 'speech')).strip().lower()
+    if tts_backend not in ('speech', 'irodori-cpu'):
+        raise SystemExit('[duplex] tts_backend は "speech" か "irodori-cpu" を指定してください。')
+    tts_binary = resolve(config.get('tts_binary') or speech_binary)
     for label, path in [('ATD', atd_dir), ('Gemma', gemma_dir)]:
         if not Path(path).is_dir():
             raise SystemExit(f'{label} のローカルモデルがありません: {path}\n'
                              '自動ダウンロードは行いません。config.toml のパスを確認してください。')
     if config.get('mtp_enabled', True) and not Path(assistant_dir).is_dir():
         log.warning('MTP assistant のローカルモデルがありません: %s（通常生成へ切り替えます）', assistant_dir)
-    if not Path(speech_binary).is_file():
-        raise SystemExit(f'speech.cpp の実行ファイルがありません: {speech_binary}')
+    if not Path(tts_binary).is_file():
+        raise SystemExit(f'TTS worker の実行ファイルがありません: {tts_binary}')
+    asr_binary = resolve(config.get('asr_binary') or speech_binary)
+    if config.get('asr_model', 'parakeet-tdt_ctc-0.6b-ja:q4_k') and not Path(asr_binary).is_file():
+        raise SystemExit(f'ASR の実行ファイルがありません: {asr_binary}')
 
     t0 = time.time()
     atd = AtdSession(atd_dir, device=args.device, quant=config.get('atd_quant', '4bit'))
     log.info('ATD loaded in %.1fs', time.time() - t0)
 
     synth = ClauseSynthesizer(
-        speech_binary,
+        tts_binary,
         config.get('speech_model', 'irodori-tts:q8_0'),
         device=config.get('speech_device', 'gpu'),
         steps=int(config.get('speech_steps', 24)),
         reference=resolve(config.get('speech_reference')) if config.get('speech_reference') else None,
         seed=int(config.get('speech_seed', 42)),
-        ack_phrases=config.get('ack_phrases'))
+        threads=int(config.get('speech_threads', 14)),
+        ack_phrases=config.get('ack_phrases'), backend=tts_backend,
+        codec_decoder=config.get('speech_codec_decoder'))
 
     def on_clause(text):
         spoken = strip_tags(text, session.gestures)
@@ -2291,11 +2766,25 @@ def main():
 
     transcriber = None
     asr_model = config.get('asr_model', 'parakeet-tdt_ctc-0.6b-ja:q4_k')
+    asr_streaming = bool(config.get('asr_streaming', False))
+    # 途中経過を出す経路は speech.cpp 0.20.0 の Haas-ja-v1.5（`speech asr - --vad`）を使う。
+    # 既定の音声経路（parakeet + 一括）へ戻すときは asr_streaming = false。
     if asr_model:
-        transcriber = TranscriptWorker(
-            speech_binary,
-            asr_model, device=config.get('asr_device', 'cpu'),
-            threads=int(config.get('asr_threads', 4)))
+        if asr_streaming:
+            transcriber = StreamingTranscriber(
+                asr_binary, asr_model,
+                vad=str(config.get('asr_vad', 'silero-vad')),
+                device=config.get('asr_device', 'cpu'),
+                threads=int(config.get('asr_threads', 6)),
+                chunk_ms=int(config.get('asr_chunk_ms', 160)),
+                right_context_ms=int(config.get('asr_right_context_ms', 640)),
+                transcript_mode=str(config.get('asr_transcript_mode', 'intended')),
+                settle_s=float(config.get('asr_settle_s', StreamingTranscriber.SETTLE_S)))
+        else:
+            transcriber = TranscriptWorker(
+                speech_binary,
+                asr_model, device=config.get('asr_device', 'cpu'),
+                threads=int(config.get('asr_threads', 4)))
 
     sidecar = None
     if llm == 'magnitude':
@@ -2339,7 +2828,10 @@ def main():
                           keep_clause_min_logprob=float(config.get('keep_clause_min_logprob', -0.9)),
                           keep_clauses=int(config.get('keep_clauses', 4)),
                           provisional_grace_chunks=int(config.get('provisional_grace_chunks', 2)),
-                          partial_draft_after_s=float(config.get('partial_draft_after_s', 1.5)))
+                          partial_draft_after_s=float(config.get('partial_draft_after_s', 1.5)),
+                          asr_stream=transcriber if asr_streaming else None)
+    if asr_streaming and transcriber is not None:
+        transcriber.on_partial = engine.on_asr_partial
 
     def on_synth_message(message):
         if message.pop('speculative', False):
@@ -2356,6 +2848,9 @@ def main():
     hello = lambda: {'type': 'ready', 'speech_startup_s': synth.startup_s,
                      'ack_phrases': len(synth.ack_wavs),
                      'backend': 'magnitude' if llm == 'magnitude' else 'transformers',
+                     'asr_stream': asr_streaming,
+                     'asr_alive': getattr(transcriber, 'alive', None),
+                     'tts_backend': synth.backend,
                      'vram_gb': (round(torch.cuda.memory_allocated() / 1e9, 3)
                                  if torch is not None else None),
                      'mtp_enabled': getattr(session, 'mtp_enabled', False),

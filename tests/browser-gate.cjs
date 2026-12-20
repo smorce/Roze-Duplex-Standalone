@@ -79,13 +79,14 @@ test('疑似マイクから文字起こし・返答・実 WAV 再生・母音口
   // 発話検出で「あなた」の行が先に確保され、左下は聞き取り中の表示になる。
   await page.waitForFunction(()=>{
    const snapshot=RozeStandalone.snapshot();
-   return snapshot.chats.length>=2&&snapshot.chats.some(row=>row.pending);
+   return snapshot.chats.length>=2&&snapshot.chats.some(row=>row.state==='partial');
   },{},{timeout:15000});
   const orderOf=()=>page.evaluate(()=>[...document.querySelectorAll('#chat .message')]
    .map(row=>`${row.dataset.turn}:${row.dataset.reply}:${row.classList.contains('user')?'user':'assistant'}`));
   const orderBefore=await orderOf();
   assert.deepEqual(orderBefore,['1:1:user','1:1:assistant']);
-  assert.match(await page.locator('#userTranscript').textContent(),/聞き取り中/);
+  assert.equal(await page.locator('#userTranscript').textContent(),'りんごを3個');
+  assert.equal(await page.locator('#chat .message.user').count(),1);
 
   await page.waitForFunction(()=>RozeStandalone.snapshot().playing,{},{timeout:15000});
   await page.waitForFunction(()=>RozeStandalone.snapshot().mouthSeen.includes('a'),{},{timeout:10000});

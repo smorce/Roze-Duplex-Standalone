@@ -34,9 +34,17 @@ ack_phrases = ["ん？", "あら？", "なあに？", "どうしたの？", "ん
 keep_clauses = 4
 keep_clause_min_logprob = -0.9
 
-asr_model = "parakeet-tdt_ctc-0.6b-ja:q4_k"
+# Haas の途中経過を自分の吹き出しへ表示する。従来の一括 ASR へ戻すときは
+# asr_streaming = false、asr_model = "parakeet-tdt_ctc-0.6b-ja:q4_k"、asr_threads = 4。
+asr_streaming = true
+asr_binary = "~/GPU/EvenHub-app/speech.cpp-0.20.0/build/speech"
+asr_model = "haas-ja-v1.5"
 asr_device = "cpu"
-asr_threads = 4
+asr_threads = 6
+asr_chunk_ms = 160
+asr_right_context_ms = 640
+# フィラー・言い淀みを除いた本文を、partial / final / 会話履歴で一致させる。
+asr_transcript_mode = "intended"
 # engine 起動前に必要な空き VRAM。未指定なら transformers 経路は 20、
 # magnitude 経路（engine 側 6GB 程度）は 10。
 # min_free_vram_gib = 20
@@ -44,11 +52,18 @@ asr_threads = 4
 atd_quant = "4bit"
 atd_dir = "~/env2/work/aituber-fullduplex/models/realtime1-mini-atd"
 gemma_dir = "~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it"
+# 現行 speech.cpp GPU へ戻すときは tts_backend = "speech"、tts_binary = speech_binary、
+# speech_model = "irodori-tts:q8_0"、speech_device = "gpu"、speech_steps = 24、
+# speech_codec_decoder をコメントアウトする。
+tts_backend = "irodori-cpu"
+tts_binary = "~/.local/bin/irodori-cpu"
 speech_binary = "~/GPU/EvenHub-app/speech.cpp/build/speech"
-speech_model = "irodori-tts:q8_0"
-speech_device = "gpu"
-speech_steps = 24
+speech_model = "irodori-tts-v5-mf"
+speech_device = "cpu"
+speech_steps = 4
 speech_seed = 42
+speech_threads = 6
+speech_codec_decoder = "fast-24k"
 # ロゼの参照音声を使う場合は assets/reference.wav へコピーし、下行を有効にする。
 # speech_reference = "assets/reference.wav"
 mic_gate_while_playing = false

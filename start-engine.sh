@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ATD 4bit + Gemma 4 E4B 4bit + 常駐 GPU speech.cpp TTS を起動する。
+# ATD + Gemma / Magnitude + 常駐 TTS worker + 表示用 ASR を起動する。
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${DUPLEX_PYTHON:-$HERE/.venv-engine/bin/python}"

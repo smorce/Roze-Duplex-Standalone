@@ -32,11 +32,15 @@ async def main():
                     await send({'type': 'session_ok'})
                 elif message['type'] == 'mic' and not replied:
                     replied = True
-                    # 実 engine と同じ順序: 発話検出で「あなた」の行を確保 → 返答の文節 →
-                    # 少し遅れて文字起こしが同じ行を更新する。
+                    # 実 engine と同じ順序: 発話検出で「あなた」の行を確保 → partial →
+                    # 返答の文節 → 少し遅れて確定文が同じ行を更新する。
                     await send({'type': 'chat', 'role': 'user', 'text': '',
                                 'turn': 1, 'reply': 1, 'kind': 'turn',
                                 'id': 'turn-1', 'state': 'listening'})
+                    await asyncio.sleep(0.15)
+                    await send({'type': 'chat', 'role': 'user', 'text': 'りんごを3個',
+                                'turn': 1, 'reply': 1, 'kind': 'turn',
+                                'id': 'turn-1', 'state': 'partial'})
                     await asyncio.sleep(0.15)
                     await send({'type': 'chat', 'role': 'assistant', 'text': '3個ですね。',
                                 'turn': 1, 'reply': 1, 'kind': 'reply'})

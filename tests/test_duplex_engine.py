@@ -21,6 +21,27 @@ def wav_bytes(seconds=0.2, rate=16000):
     return buf.getvalue()
 
 
+def test_irodori_cpu_worker_command_keeps_speech_protocol_but_has_no_device():
+    synth = OP.ClauseSynthesizer('irodori-cpu', 'irodori-tts-v5-mf', backend='irodori-cpu',
+                                 threads=6, codec_decoder='fast-24k')
+    child = type('Child', (), {})()
+    # start の Popen だけを差し替え、実モデルなしでコマンドを確認する。
+    import unittest.mock
+    import io
+    ready = json.dumps({'type': 'ready', 'model': {'sample_rate': 48000}}).encode() + b'\n'
+    child.stdout = io.BytesIO(ready)
+    child.stderr = io.BytesIO()
+    with unittest.mock.patch('subprocess.Popen', return_value=child) as popen, \
+            unittest.mock.patch.object(synth, '_synthesize', return_value=(wav_bytes(), {})):
+        synth.start()
+    command = popen.call_args.args[0]
+    assert command[:3] == ['irodori-cpu', 'worker', 'irodori-tts-v5-mf']
+    assert '--device' not in command
+    assert command[command.index('--threads') + 1] == '6'
+    assert command[command.index('--codec-decoder') + 1] == 'fast-24k'
+    assert synth.backend == 'irodori-cpu'
+
+
 def pcm(samples):
     return b'\x01\x00' * samples
 

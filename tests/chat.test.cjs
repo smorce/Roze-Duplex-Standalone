@@ -78,3 +78,25 @@ test('中身も状態も無いメッセージは行を作らない',()=>{
  assert.equal(log.apply({role:'system',text:'x',turn:1,reply:1}),null);
  assert.equal(log.all().length,0);
 });
+
+test('発話中は途中経過（partial）を同じ行に上書きし、確定で置き換える',()=>{
+ const log=new ChatLog();
+ log.apply({role:'user',text:'',turn:1,reply:1,kind:'turn',id:'turn-1',state:'listening'});
+ const pending=log.latest('user');
+ assert.equal(displayText(pending),LISTENING);
+ // speech.cpp の delta が届くたびに、同じ行の本文だけが伸びる（行は増えない）。
+ log.apply({role:'user',text:'りんごを',turn:1,reply:1,kind:'turn',id:'turn-1',state:'partial'});
+ assert.equal(log.all().length,1);
+ assert.equal(log.latest('user'),pending);
+ assert.equal(displayText(log.latest('user')),'りんごを');
+ assert.equal(log.latest('user').pending,false);
+ log.apply({role:'user',text:'りんごを3個',turn:1,reply:1,kind:'turn',id:'turn-1',state:'partial'});
+ assert.equal(displayText(log.latest('user')),'りんごを3個');
+ // 確定は同じ行を done で置き換える。並びも位置も変わらない。
+ const before=log.all()[0];
+ log.apply({role:'user',text:'りんごを3個お願いします。',turn:1,reply:1,kind:'turn',id:'turn-1',state:'done'});
+ assert.equal(log.all().length,1);
+ assert.equal(log.all()[0],before);
+ assert.equal(displayText(log.all()[0]),'りんごを3個お願いします。');
+ assert.equal(log.all()[0].state,'done');
+});

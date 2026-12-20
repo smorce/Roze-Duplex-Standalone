@@ -23,7 +23,8 @@ AITuber Full-duplex の音声会話系を、配信プラットフォームから
 - 既定は fork した **Magnitude + Gemma 4 E4B QAT**。480ms ごとの音声行を、生成中の同じ KV へ追記
 - 設定で従来の Transformers（Gemma 4 E4B-it bnb 4bit + MTP **k=2**）へ戻せる
 - テキスト入力を同じ会話履歴へ入れ、音声と共通の Gemma・TTS・口パク経路で返答
-- speech.cpp の常駐 GPU worker（Irodori-TTS q8_0、steps=24）で文節ごとに合成
+- irodori-cpu の常駐 worker（Irodori-TTS v5 MF、Fast Decoder）で文節ごとに合成
+- Haas-ja-v1.5 のストリーミング ASR で、発話中の自分の吹き出しを逐次更新
 - 聞きながらのドラフト、割り込み後の答え直し、相づち、古い会話の抽出要約への畳み込み
 - 左 2/3 の静止画・口パク・USER／ロゼの波形と文字起こし、右 1/3 の吹き出し会話
 
@@ -43,8 +44,8 @@ duplex_engine.py（WSL）
     ├─ ATD 4bit
     ├─ 音声塔 sidecar（5.76s 窓 → 音声行）
     ├─ magnitude-engine :10101（fork、GGUF QAT、live KV 追記）
-    ├─ speech.cpp 常駐 GPU TTS worker
-    └─ speech.cpp ASR（CPU、Parakeet Japanese）
+    ├─ irodori-cpu 常駐 TTS worker（CPU）
+    └─ speech.cpp 0.20.0 ASR（CPU、Haas-ja-v1.5 streaming）
 ```
 
 配信プラットフォーム側の 17863／17865 とは別に、**Web=17963、engine=17965** を使います。
@@ -66,7 +67,7 @@ Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の ready 時使用量は 13.
 
 ### モデル / 外部プログラム
 
-重みと speech.cpp はこの Git リポジトリに含めていません。`config.toml` で場所を指定します。
+重み・speech.cpp・irodori-cpu はこの Git リポジトリに含めていません。`config.toml` で場所を指定します。
 
 | 依存 | 既定値 / 備考 |
 |---|---|
@@ -74,9 +75,10 @@ Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の ready 時使用量は 13.
 | Gemma 4 E4B-it | `~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it` |
 | Magnitude fork / QAT GGUF | `[magnitude] engine_binary` / `inference_model` / `inference_projector` |
 | MTP assistant | `~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it-assistant` |
-| speech.cpp | `~/GPU/EvenHub-app/speech.cpp/build/speech` |
-| TTS | `irodori-tts:q8_0`、worker protocol 3、GPU、steps=24 |
-| ASR | `parakeet-tdt_ctc-0.6b-ja:q4_k`、CPU |
+| speech.cpp 0.20.0 | `~/GPU/EvenHub-app/speech.cpp-0.20.0/build/speech` |
+| irodori-cpu 0.2.1 | `~/.local/bin/irodori-cpu` |
+| TTS | `irodori-tts-v5-mf`、CPU 6 threads、steps=4、Fast Decoder |
+| ASR | `haas-ja-v1.5`、CPU 6 threads、160ms chunk、intended |
 | Python | 3.12 |
 | ffmpeg | ファイル入力ゲートを使う場合 |
 
@@ -87,8 +89,18 @@ Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の ready 時使用量は 13.
 **起動経路は Hugging Face offline モードです。** `start-engine.sh` を使わない直接実行でも、
 Gemma / MTP / ATD の Transformers 読み込みはローカルファイルだけを使います。
 ATD・Gemma・MTP のディレクトリや speech.cpp が見つからない場合は、自動取得せず終了します。
-speech.cpp 側の TTS / ASR モデルも、起動前にローカルキャッシュへ用意してください。
+speech.cpp / irodori-cpu 側の TTS / ASR モデルも、起動前にローカルキャッシュへ用意してください。
 Magnitude の fork 適用・ビルド・QAT GGUF の指定は [docs/magnitude.md](docs/magnitude.md) を参照してください。
+
+既定の表示用 ASR は speech.cpp 0.20.0 の `haas-ja-v1.5`（CPU・160ms chunk・
+`transcript_mode=intended`）です。発話中の partial と確定文は同じ「あなた」の吹き出しへ
+表示され、フィラー・言い淀みを除いた確定文が会話履歴にも入ります。ATD と Gemma の
+音声入力・ターン判定は従来どおりで、ASR が停止しても会話は継続します。
+`asr_streaming=false` と parakeet の設定で、ターン終了後に一括認識する従来経路へ戻せます。
+
+既定の TTS worker は irodori-cpu 0.2.1 の `irodori-tts-v5-mf`（6 threads・Fast Decoder）です。
+従来の speech.cpp GPU / `irodori-tts:q8_0` とは別モデルなので、同じ seed でも声は同一では
+ありません。`config.toml` の `tts_backend` 周辺のコメントどおりに設定すると従来経路へ戻せます。
 
 ### モデルと実行プログラムの入手先
 
@@ -99,6 +111,9 @@ Magnitude の fork 適用・ビルド・QAT GGUF の指定は [docs/magnitude.md
 - [fishaudio/realtime1-mini-atd](https://huggingface.co/fishaudio/realtime1-mini-atd)
 - [nyosegawa/speech.cpp](https://github.com/nyosegawa/speech.cpp) — ビルド方法、TTS / ASR モデルの取得方法
 - [speech.cpp のモデル一覧とライセンス](https://github.com/nyosegawa/speech.cpp/blob/main/docs/models.md)
+- [third-intelligence/Haas-ja-v1.5](https://huggingface.co/third-intelligence/Haas-ja-v1.5) — Apache 2.0
+- [nyosegawa/irodori-cpu](https://github.com/nyosegawa/irodori-cpu) — Apache 2.0、worker / Fast Decoder
+- [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) — MIT、利用上の倫理条件も確認
 - [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS)
 
 ### ロゼの参照音声
