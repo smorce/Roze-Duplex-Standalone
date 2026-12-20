@@ -114,7 +114,10 @@ async def stream_overlay(base, first, second, recorder, speed, delay=1.2, post_s
             await ws.send(silence)
             await asyncio.sleep(FRAME / SR / speed)
         if played:
-            await asyncio.sleep(0.2)
+            # 最初の文節の再生が始まったら、その文節が終わる前に B を重ねる。
+            # 0.2 秒待つと、短い第一文節（約 1 秒）の終わり際に ATD の TAKEN が
+            # 間に合わず、訂正ではなく次の user ターンになる run があった。
+            await asyncio.sleep(0.05)
         else:
             for _ in range(int(delay * SR / FRAME)):
                 await ws.send(silence)

@@ -80,6 +80,11 @@ async def player(base, recorder, stop, speed):
             if kind == 'duplex_chat':
                 recorder.add('chat', role=message.get('role'), kind=message.get('kind'),
                              turn=message.get('turn'), reply=message.get('reply'), text=message.get('text'))
+            elif kind == 'role':
+                # 直前の接続が閉じ切る前に繋ぐと、後から再生権を受け取る（ブラウザと同じ）。
+                if message.get('owner'):
+                    recorder.add('role', owner=True)
+                    await ws.send(json.dumps({'type': 'ready', 'ready': True}))
             elif kind == 'clear':
                 recorder.add('clear', generation=message.get('generation'))
             elif kind == 'utterance':
