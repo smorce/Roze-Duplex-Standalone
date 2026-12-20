@@ -331,3 +331,13 @@ def test_correction_preroll_is_not_duplicated_and_old_turn_is_not_reused():
     assert asr.feeds[before:] == [preroll, b'\x03\x00' * OP.ATD_CHUNK]
     assert preroll.endswith(b'\x02\x00' * (OP.ATD_CHUNK * 2))
     assert b'\x01\x00' * OP.ATD_CHUNK not in preroll
+
+    # 訂正の行も通常発話と同じく、partial → done を同じ id で更新する。
+    cell = engine.correction_chat
+    engine.on_asr_partial(cell, 'ごめん、五個')
+    partial = [m for m in sent if m.get('state') == 'partial'][-1]
+    assert partial['kind'] == 'correction' and partial['id'] == cell['id']
+    engine._update_chat(cell, 'ごめん、五個に変更で。')
+    final = [m for m in sent if m.get('state') == 'done'][-1]
+    assert final['kind'] == 'correction' and final['id'] == partial['id']
+    assert final['text'] == 'ごめん、五個に変更で。'
