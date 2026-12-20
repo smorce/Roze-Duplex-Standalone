@@ -75,7 +75,10 @@ class MagnitudeAudio:
         if not ready.get('ready'):
             raise RuntimeError('音声 sidecar が ready を返しませんでした: %r' % (ready,))
         self.hidden = int(ready.get('hidden', 0))
-        log.info('audio sidecar ready (hidden %d, device %s)', self.hidden, ready.get('device'))
+        self.ready = ready
+        log.info('audio sidecar ready (hidden %d, device %s, cached %s, compiled %s, warmup %.1fs)',
+                 self.hidden, ready.get('device'), ready.get('cached'), ready.get('compiled'),
+                 float(ready.get('warmup_s') or 0.0))
 
     # ---- フレーム ----
 
@@ -278,8 +281,8 @@ class MagnitudeSession:
         self.tick_ms.append(tick_ms)
         self.tick_ms = self.tick_ms[-100:]
         if tick_ms > 250 or len(self.tick_ms) % 10 == 0:
-            log.info('audio tick %.0f ms (rows %d, window %.2fs)', tick_ms, rows,
-                     len(self._pcm_history) / 2 / SR)
+            log.info('audio tick %.0f ms (rows %d, window %.2fs, sidecar %.0f ms)',
+                     tick_ms, rows, len(self._pcm_history) / 2 / SR, float(side_ms))
 
     # ---- ターンの区切り ----
 

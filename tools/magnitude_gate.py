@@ -82,8 +82,15 @@ def clear_session(base):
         return json.loads(response.read().decode())
 
 
-async def stream_overlay(base, first, second, recorder, speed, delay=1.2, post_s=6.0):
-    """A を送り、`delay` 秒の無音のあと B を重ねる（A の返答生成中に割り込む）。"""
+async def stream_overlay(base, first, second, recorder, speed, delay=1.2, post_s=6.0,
+                         playback_wait=12.0):
+    """A を送り、返答の再生が始まってから B を重ねる（再生中の割り込み）。
+
+    以前は A のあと固定 `delay` 秒の無音を置いていた。返答の生成が速いと
+    再生開始より先に B が届き、割り込みではなく同じ user ターンの続きとして
+    扱われる（S18 で実測）。再生開始（`utterance`）を待ち、始まらないときだけ
+    従来の固定 `delay` に落とす。
+    """
     uri = base.replace('http', 'ws') + '/ws/mic'
 
     async def send(ws, pcm):
@@ -96,10 +103,23 @@ async def stream_overlay(base, first, second, recorder, speed, delay=1.2, post_s
     silence = b'\x00\x00' * FRAME
     async with websockets.connect(uri, origin=base) as ws:
         await send(ws, first)
-        for _ in range(int(delay * SR / FRAME)):
+        # 再生開始を待つ間も無音を送り続ける。送らないと ATD がターンの終わりを
+        # 検出できず、返答が始まらないまま待ち続ける（S18 で実測）。
+        played = False
+        deadline = time.monotonic() + playback_wait
+        while time.monotonic() < deadline:
+            if recorder.utterance.is_set():
+                played = True
+                break
             await ws.send(silence)
             await asyncio.sleep(FRAME / SR / speed)
-        recorder.add('overlay', started=True)
+        if played:
+            await asyncio.sleep(0.2)
+        else:
+            for _ in range(int(delay * SR / FRAME)):
+                await ws.send(silence)
+                await asyncio.sleep(FRAME / SR / speed)
+        recorder.add('overlay', started=played, delay=delay)
         await send(ws, second)
         for _ in range(int(post_s * SR / FRAME)):
             await ws.send(silence)
@@ -172,9 +192,9 @@ def main(argv=None):
     parser.add_argument('--tail', type=float, default=8.0)
     parser.add_argument('--post-silence', type=float, default=6.0)
     parser.add_argument('--overlay-delay', type=float, default=1.8,
-                        help='A のあと、割り込み音声 B を重ねるまでの無音（秒）')
+                        help='再生開始を待てないとき、割り込み音声 B を重ねるまでの無音（秒）')
     parser.add_argument('--backchannel-delay', type=float, default=3.0,
-                        help='相づちの前に返答再生を始めるための無音（秒）')
+                        help='再生開始を待てないとき、相づちを重ねるまでの無音（秒）')
     parser.add_argument('--out')
     args = parser.parse_args(argv)
 
