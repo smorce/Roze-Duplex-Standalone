@@ -70,9 +70,10 @@ speech_codec_decoder = "fast-24k"
 speech_instructions = "20歳くらいのツンデレ型アンドロイド少女が、感情の起伏激しく話している。照れると言葉に詰まりながら早口にまくし立て、拗ねるとぶっきらぼうに、嬉しいと弾むように話す。短く歯切れよく、語尾は強めで、ところどころ「っ」と詰まる。"
 speech_tag_prefix = "[sulky, pouting, shy, flustered, proud, smug]"
 speech_wrap_tag = "forceful"
-# ロゼの参照音声（2026-12-22 のツンデレ調整サンプル D）。wav 自体は配布しない
-# （.gitignore 済み）。ファイルが無い環境では参照なしで起動する。
-speech_reference = "assets/reference.wav"
+# ロゼの参照音声（2026-12-22 のツンデレ調整サンプル D を voice 化）。音声ファイルは
+# 配布しない（.gitignore 済み）。ファイルが無い環境では参照なしで起動する。
+# 作り直し: irodori-cpu voice --model irodori-tts-v5-mf assets/reference.wav assets/reference.voice.gguf
+speech_reference = "assets/reference.voice.gguf"
 mic_gate_while_playing = false
 
 persona = """
