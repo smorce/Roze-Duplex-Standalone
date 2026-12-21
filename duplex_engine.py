@@ -2757,12 +2757,18 @@ def main():
     atd = AtdSession(atd_dir, device=args.device, quant=config.get('atd_quant', '4bit'))
     log.info('ATD loaded in %.1fs', time.time() - t0)
 
+    speech_reference = resolve(config.get('speech_reference')) \
+        if config.get('speech_reference') else None
+    if speech_reference and not Path(speech_reference).is_file():
+        # 参照音声は配布しないため、無い環境では参照なしで起動する。
+        log.warning('参照音声がありません（参照なしで起動します）: %s', speech_reference)
+        speech_reference = None
     synth = ClauseSynthesizer(
         tts_binary,
         config.get('speech_model', 'irodori-tts:q8_0'),
         device=config.get('speech_device', 'gpu'),
         steps=int(config.get('speech_steps', 24)),
-        reference=resolve(config.get('speech_reference')) if config.get('speech_reference') else None,
+        reference=speech_reference,
         seed=int(config.get('speech_seed', 42)),
         threads=int(config.get('speech_threads', 14)),
         ack_phrases=config.get('ack_phrases'), backend=tts_backend,
