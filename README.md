@@ -1,10 +1,9 @@
-WSL2のターミナルで、リポジトリのフォルダから1本で起動できます。
-
 起動:
 ```
-cd "/mnt/c/Users/kbpsh/OneDrive/ドキュメント/Playground/Roze-Duplex-Standalone"
-./start.sh
+.\start.ps1
 ```
+http://127.0.0.1:17963
+
 これでMagnitude、engine＋音声sidecar、Webサーバーが順に立ち上がります。engine 用と server 用の
 Python は、リポジトリ内の `.venv-engine` / `.venv-server`、なければ実測済みの
 `$HOME/env2/work/aituber-fullduplex/.venv` / `.venv-server` を自動で使います。
