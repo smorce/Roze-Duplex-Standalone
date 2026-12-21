@@ -186,13 +186,18 @@ class ClauseSynthesizer:
 
     def __init__(self, binary, model, device='gpu', steps=24, reference=None, seed=42,
                  threads=14, on_message=None, ack_phrases=None, backend='speech',
-                 codec_decoder=None):
+                 codec_decoder=None, instructions=None, tag_prefix=None, wrap_tag=None):
         self.binary = os.path.expanduser(binary)
         self.model = model
         self.backend = backend
         self.device = device
         self.steps = steps
         self.codec_decoder = codec_decoder
+        # Irodori-TTS v5 の合わせ技: Style caption（instructions）＋文頭の [] 演技タグ
+        # ＋ <> 囲みタグ。感情タグ単体だと棒読みになりやすいため3点セットで固定する。
+        self.instructions = instructions or None
+        self.tag_prefix = tag_prefix or None
+        self.wrap_tag = wrap_tag or None
         self.reference = os.path.expanduser(reference) if reference else None
         self.seed = seed
         self.threads = threads
@@ -306,6 +311,14 @@ class ClauseSynthesizer:
             finally:
                 self.q.task_done()
 
+    def _tts_text(self, text):
+        """worker へ渡す合成用テキスト。表示・履歴の文は変えない。"""
+        if self.wrap_tag:
+            text = '<%s>%s</%s>' % (self.wrap_tag, text, self.wrap_tag)
+        if self.tag_prefix:
+            text = self.tag_prefix + ' ' + text
+        return text
+
     def _synthesize(self, req_id, text, epoch):
         t0 = time.perf_counter()
         ttfa = None
@@ -315,8 +328,11 @@ class ClauseSynthesizer:
                 return None, None
             self.active_id = req_id
             # cancel と同じロックの中で送る（cancel が先なら epoch 不一致で送らない）。
-            self._send({'type': 'synthesize', 'id': req_id, 'text': text,
-                        'seed': self.seed, 'steps': self.steps})
+            request = {'type': 'synthesize', 'id': req_id, 'text': self._tts_text(text),
+                       'seed': self.seed, 'steps': self.steps}
+            if self.instructions:
+                request['instructions'] = self.instructions
+            self._send(request)
         try:
             while True:
                 line = self.worker.stdout.readline()
@@ -2750,7 +2766,10 @@ def main():
         seed=int(config.get('speech_seed', 42)),
         threads=int(config.get('speech_threads', 14)),
         ack_phrases=config.get('ack_phrases'), backend=tts_backend,
-        codec_decoder=config.get('speech_codec_decoder'))
+        codec_decoder=config.get('speech_codec_decoder'),
+        instructions=config.get('speech_instructions'),
+        tag_prefix=config.get('speech_tag_prefix'),
+        wrap_tag=config.get('speech_wrap_tag'))
 
     def on_clause(text):
         spoken = strip_tags(text, session.gestures)

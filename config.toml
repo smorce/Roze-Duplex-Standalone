@@ -64,6 +64,12 @@ speech_steps = 4
 speech_seed = 42
 speech_threads = 6
 speech_codec_decoder = "fast-24k"
+# ロゼの声はツンデレ少女で固定する。Irodori-TTS v5 は感情指定だけだと棒読みに
+# なりやすいため、Style caption（話し方）＋文頭の [] 演技タグ＋ <> 囲みタグの
+# 合わせ技にする。強すぎる場合は speech_wrap_tag を外すかタグを減らす。
+speech_instructions = "少し勝ち気なツンデレ少女が、照れを隠してぶっきらぼうに、でもどこか嬉しそうに話している。短く歯切れよく、語尾は少し強めに。"
+speech_tag_prefix = "[sulky, pouting, shy, flustered]"
+speech_wrap_tag = "forceful"
 # ロゼの参照音声を使う場合は assets/reference.wav へコピーし、下行を有効にする。
 # speech_reference = "assets/reference.wav"
 mic_gate_while_playing = false
