@@ -14,10 +14,12 @@ usage:
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 import io
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -145,6 +147,80 @@ def chat_message(role, text, *, turn=0, reply=0, kind='', chat_id=None, state=''
     return message
 
 
+def has_speech(pcm, reference, floor=40.0):
+    """pcm に、背景より明らかに大きい音が 20ms でもあるか。
+
+    下書きをそのまま使ってよいか（聞いていない音声が無いか）の判定なので、短い語尾や
+    小さい声も拾う側へ倒す。雑音を拾っても、下書きを捨てて作り直すだけで済む。
+    背景は、pcm と reference の静かな所と、声の大きさの 5% のうち、最も小さいものとみなす。
+    """
+    def levels(data):
+        samples = array.array('h', data[:len(data) // 2 * 2])
+        size = SR // 50
+        return [math.sqrt(sum(x * x for x in samples[i:i + size]) / size)
+                for i in range(0, len(samples) - size + 1, size)]
+
+    fresh = levels(pcm)
+    if not fresh:
+        return False
+    heard = sorted(levels(reference[-5 * SR * 2:]))
+    background = [sorted(fresh)[len(fresh) // 5]]
+    if heard:
+        background += [heard[len(heard) // 10], heard[int(len(heard) * 0.9)] * 0.05]
+    return max(fresh) >= max(floor, min(background) * 2.5)
+
+
+class LatencyTrace:
+    """1 ターンの「発話の終わり → 最初の音声」を 1 行のログで追う。"""
+
+    ORDER = ('eager', 'end', 'draft', 'commit', 'clause', 'tts_start', 'tts_done', 'audio_sent')
+    DRAFT = ('draft', 'clause', 'tts_start', 'tts_done')
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.kind = None
+        self.marks = {}
+        self.last = None
+        self.job = 0                # 合成の予約に付ける番号。返答か下書きが変わるたびに進む。
+
+    def start(self, kind):
+        with self.lock:
+            self.job += 1
+            self.kind = kind
+            self.marks = {}
+
+    def mark(self, name, *, latest=False, job=None):
+        """latest=False なら最初の 1 回だけ記録する。前の返答の合成（job 違い）は無視する。"""
+        with self.lock:
+            if job is not None and job != self.job:
+                return
+            if self.kind is None or (name in self.marks and not latest):
+                return
+            self.marks[name] = time.monotonic()
+            if name != 'audio_sent' or 'commit' not in self.marks:
+                return
+            base = self.marks.get('end', self.marks['commit'])
+            self.last = {'kind': self.kind, 'drafted': 'draft' in self.marks,
+                         **{key: round((self.marks[key] - base) * 1000)
+                            for key in self.ORDER if key in self.marks}}
+            self.kind = None
+            line = ' '.join('%s=%+d' % (key, self.last[key])
+                            for key in self.ORDER if key in self.last)
+        log.info('latency %s (ms from %s): %s', self.last['kind'],
+                 'end' if 'end' in self.last else 'commit', line)
+
+    def forget(self, *names):
+        with self.lock:
+            for name in names:
+                self.marks.pop(name, None)
+
+    def forget_draft(self):
+        with self.lock:
+            self.job += 1
+            for name in self.DRAFT:
+                self.marks.pop(name, None)
+
+
 class TurnPolicy:
     """ATD のイベントから「いつ確定するか・いつ止めるか」だけを決める（音声モデルに依存しない）。"""
 
@@ -224,6 +300,9 @@ class ClauseSynthesizer:
         self.timings = []
         self.active_id = None
         self.on_message = on_message
+        self.on_start = None        # 文節の合成を始めたとき（遅延の計測用）
+        self.trace_job = lambda: None   # 予約した時点の返答の番号（遅延の計測用）
+        self.jobs = set()           # 有効な合成の id。取り消すと外れ、合成も配送もしない。
         self.worker = None
         self.sample_rate = 48000
         self.startup_s = None
@@ -276,13 +355,15 @@ class ClauseSynthesizer:
             return None
         with self.lock:
             self.serial += 1
-            item = (self.serial, self.epoch, spoken, tagged, bool(speculative))
+            item = (self.serial, self.epoch, spoken, tagged, speculative, self.trace_job())
+            self.jobs.add('c%d_%d' % item[:2])
         self.q.put(item)
         return item[0]
 
     def cancel(self):
         with self.lock:
             self.epoch += 1
+            self.jobs = set()
             active = self.active_id
         while True:
             try:
@@ -292,6 +373,21 @@ class ClauseSynthesizer:
                 break
         # 合成中の id だけを取り消す（worker が待機中なら cancel は送らない）。
         if active is not None:
+            self._send({'type': 'cancel', 'id': active})
+
+    @property
+    def busy(self):
+        """合成中・合成待ちの文節があるか。"""
+        with self.lock:
+            return self.active_id is not None or not self.q.empty()
+
+    def cancel_jobs(self, serials):
+        """指定した番号の合成だけを取り消す（ほかの文節は残す）。"""
+        with self.lock:
+            ids = {'c%d_%d' % (serial, self.epoch) for serial in serials}
+            self.jobs -= ids
+            active = self.active_id
+        if active in ids:
             self._send({'type': 'cancel', 'id': active})
 
     def _send(self, obj):
@@ -307,14 +403,20 @@ class ClauseSynthesizer:
     def _synth_loop(self):
         while not self.stop:
             try:
-                serial, epoch, spoken, tagged, speculative = self.q.get(timeout=0.05)
+                serial, epoch, spoken, tagged, speculative, trace_job = self.q.get(timeout=0.05)
             except queue.Empty:
                 continue
+            req_id = 'c%d_%d' % (serial, epoch)
             try:
                 with self.lock:
-                    if epoch != self.epoch:
+                    if req_id not in self.jobs:
                         continue
-                wav, timing = self._synthesize('c%d_%d' % (serial, epoch), spoken, epoch)
+                if self.on_start is not None:
+                    self.on_start(trace_job)
+                wav, timing = self._synthesize(req_id, spoken, epoch)
+                with self.lock:
+                    if req_id not in self.jobs:
+                        continue        # 合成中に取り消された。できていても配らない。
                 if wav is None:
                     log.warning('synthesis failed: %r (%s)', spoken[:40], self.errors[-1:] or '')
                     continue
@@ -323,10 +425,13 @@ class ClauseSynthesizer:
                          timing['ttfa_ms'])
                 self._emit({'type': 'clause', 'seq': serial, 'text': tagged,
                             'spoken': spoken, 'speculative': speculative,
+                            'trace_job': trace_job,
                             'wav': base64.b64encode(wav).decode('ascii'), **timing})
             except Exception:  # noqa: BLE001  1 文節の失敗で常駐を止めない
                 log.exception('synthesis loop failed')
             finally:
+                with self.lock:
+                    self.jobs.discard(req_id)
                 self.q.task_done()
 
     def _tts_text(self, text):
@@ -342,7 +447,8 @@ class ClauseSynthesizer:
         ttfa = None
         parts = []
         with self.lock:
-            if epoch != self.epoch:
+            # 取り出してから送るまでの間に取り消された文節は、worker へ送らない。
+            if epoch != self.epoch or (req_id.startswith('c') and req_id not in self.jobs):
                 return None, None
             self.active_id = req_id
             # cancel と同じロックの中で送る（cancel が先なら epoch 不一致で送らない）。
@@ -899,7 +1005,8 @@ class DuplexEngine:
                  tokens_per_second=6.25, draft_tokens_per_second=16.0,
                  mic_gate_while_playing=False, rollback_limit=320, ack_enabled=True,
                  keep_clause_min_logprob=-0.9, keep_clauses=4,
-                 provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None):
+                 provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None,
+                 first_clause_max_tokens=10, turn_draft_enabled=True):
         self.atd = atd
         self.session = session
         self.synth = synth
@@ -915,6 +1022,21 @@ class DuplexEngine:
         # 投機生成（聞きながらのドラフト）は表に出ないので、素の decode 速度で進める。
         self.draft_interval = 1.0 / max(0.1, draft_tokens_per_second)
         self.next_token_at = None
+        # 最初の文節が出るまでは、この token 数を上限に実時間ペースを外して生成する。
+        self.first_clause_max_tokens = first_clause_max_tokens
+        self.burst_used = 0
+        self.burst_min = 0
+        self.burst_max = 0
+        # 通常ターンの確定前ドラフト。wait は、合図の chunk までを音声行にし終える残り byte 数。
+        self.turn_draft_enabled = turn_draft_enabled
+        self.turn_draft = False
+        self.turn_draft_wait = None
+        self.draft_lock = threading.Lock()
+        self.draft_jobs = {}        # 合成番号 → None（合成中）/ message（完成）/ 'released'（確定済み）
+        self.turn_drafts = 0
+        self.turn_drafts_used = 0
+        self.trace = LatencyTrace()
+        self.idle_after_reply = False
         self.mic_gate = mic_gate_while_playing
         self.rollback_limit = rollback_limit
         self.ack_enabled = ack_enabled
@@ -1010,6 +1132,8 @@ class DuplexEngine:
         self.ack_dropped = 0
         self.spec_wavs = {}
         self.next_token_at = None
+        self._clear_turn_draft()
+        self.idle_after_reply = False
         self.policy.reset()
         self.session.reset()
         self.atd.reset()
@@ -1033,6 +1157,7 @@ class DuplexEngine:
         if not self.playing and self.generation_done and (was_playing or not self.playback_pending):
             self.generation_done = False
             self.mode = 'idle'
+            self.idle_after_reply = True
             self.tick_buf = b''
             self.interjection_buf = b''
             self.collecting = False
@@ -1042,9 +1167,14 @@ class DuplexEngine:
             self.draft_active = False
             self.next_token_at = None
 
+    def _reply_remains(self):
+        """生成が先に終わって文節の切れ目で idle になったが、まだ鳴る文節があるか。"""
+        return self.idle_after_reply and (self.playing or getattr(self.synth, 'busy', False))
+
     def note_reply_playback(self):
         """返答文節を再生キューへ渡した。playing=True が来るまで割り込み可能に保つ。"""
         self.playback_pending = True
+        self._first_clause_ready()
 
     # ---- 入力 ----
 
@@ -1073,7 +1203,7 @@ class DuplexEngine:
         text = str(text or '').strip()
         if not text or len(text) > 4000:
             return False
-        if self.playing or self.mode != 'idle':
+        if self.playing or self.mode != 'idle' or self._reply_remains():
             self.send({'type': 'interrupt', 'reason': 'text_input'})
             self.synth.cancel()
         # 話しかけの途中でテキストへ切り替えたときも、待っている吹き出しは閉じる
@@ -1085,11 +1215,13 @@ class DuplexEngine:
         self.chat_reply += 1
         self.chat_corrected = False
         self.chat_user(text, 'text')
+        self.trace.start('text')
+        self.trace.mark('commit')
         self.session.start_text_turn(text)
         self.mode = 'model'
         self.generation_done = False
         log.info('text turn committed (%d chars)', len(text))
-        self._generate(10)
+        self._generate_first(10)
         self.next_token_at = time.monotonic() + self.token_interval
         return True
 
@@ -1116,6 +1248,10 @@ class DuplexEngine:
             self._start_user_turn()
             mode = 'user'
         elif self.mode == 'idle' and event in (TAKEN, RESUMED, END, EAGER):
+            if self._reply_remains():
+                # 返答の文節がまだ残っている。割り込みとして止めてから次のターンへ移る。
+                self.send({'type': 'interrupt', 'reason': 'barge_in'})
+                self.synth.cancel()
             self._start_user_turn()
             mode = 'user'
         else:
@@ -1126,6 +1262,11 @@ class DuplexEngine:
             self.send({'type': 'turn', 'event': event, 'chunk': self.chunk,
                        'playing': self.playing, 'mode': self.mode,
                        'step_ms': round(getattr(result, 'step_ms', 0.0), 2)})
+        if self.collecting or self.mode == 'user':
+            if event in (EAGER, END):
+                self.trace.mark('eager' if event == EAGER else 'end', latest=True)
+            elif event in (TAKEN, RESUMED):
+                self.trace.forget('eager', 'end')
         if self.collecting:
             self._collect_correction(event, step)
             self.chunk += 1
@@ -1134,13 +1275,16 @@ class DuplexEngine:
             self._barge_in()
         elif decision == 'backchannel':
             # 相づちは生成・再生を続け、Gemma の音声ブロックにも混ぜない。
-            self.tick_buf = b''
+            # 下書き中の tick_buf は、外れたときに追記し直す発話の続きなので残す。
+            if not self.turn_draft:
+                self.tick_buf = b''
             self.interjection_buf = b''
         if self.collecting:
             # 割り込み直後の音声（taken の判定に使った chunk を含む）を訂正として溜める。
             self._add_correction_audio(step)
         elif self.mode == 'user':
             self.tick_buf += step
+            self._update_turn_draft(event)
             if self.asr_stream is not None:
                 # ATD と同じ音声を、そのままストリーミング ASR へ流す（途中経過のため）。
                 self.asr_stream.feed(step)
@@ -1195,12 +1339,154 @@ class DuplexEngine:
 
     def _feed_gemma(self):
         tick_bytes = self.tick_samples * 2
-        while len(self.tick_buf) >= tick_bytes:
+        # 下書き中の音声は tick_buf に残す。外れたら続きとして追記する。
+        while len(self.tick_buf) >= tick_bytes and not self.turn_draft:
             tick, self.tick_buf = self.tick_buf[:tick_bytes], self.tick_buf[tick_bytes:]
             if self.mode == 'user' and self.session.block_active:
                 self.session.append_audio(tick)
+                if self.turn_draft_wait is not None:
+                    self.turn_draft_wait -= tick_bytes
+                    if self.turn_draft_wait <= 0:
+                        self._start_turn_draft()
             else:
                 continue
+
+    # ---- 通常ターンの確定前ドラフト ----
+
+    def _update_turn_draft(self, event):
+        if event in (TAKEN, RESUMED):
+            self.turn_draft_wait = None
+            self._cancel_turn_draft('speech resumed')
+        elif (event in (EAGER, END) and self.turn_draft_enabled and not self.turn_draft
+              and self.turn_draft_wait is None
+              and getattr(self.session, 'supports_turn_draft', False)):
+            # 語尾を欠かさないよう、この chunk までが音声行になってから始める（最大 480ms）。
+            self.turn_draft_wait = len(self.tick_buf)
+
+    def _start_turn_draft(self):
+        self.turn_draft_wait = None
+        self.turn_draft = True
+        self.turn_drafts += 1
+        self.trace.mark('draft')
+        self.session.start_turn_draft()
+        self._begin_burst(10)
+        self.next_token_at = time.monotonic()
+        self._run_burst()               # Magnitude は request を出すだけ。token は pump が拾う。
+        log.info('turn draft started')
+
+    def _cancel_turn_draft(self, reason):
+        """下書きだけ捨てる。確定もせず、溜めた音声は _feed_gemma が続きとして追記する。"""
+        if not self.turn_draft:
+            return
+        self._clear_turn_draft()
+        self.session.drop_turn_draft()
+        self.next_token_at = None
+        self.trace.forget_draft()
+        log.info('turn draft dropped (%s); audio kept', reason)
+
+    def _clear_turn_draft(self):
+        self.turn_draft = False
+        self.turn_draft_wait = None
+        self.burst_max = 0
+        with self.draft_lock:
+            serials = list(self.draft_jobs)
+            self.draft_jobs.clear()
+        if serials:
+            self.synth.cancel_jobs(serials)
+
+    def synthesize_draft(self, item):
+        """下書きの文節を先に合成しておく（確定するまで送らない）。"""
+        self._first_clause_ready()
+        with self.draft_lock:
+            item['serial'] = self.synth.commit(item['spoken'], item['text'], speculative='draft')
+            if item['serial'] is not None:
+                self.draft_jobs[item['serial']] = None
+
+    def on_synth_message(self, message, deliver):
+        """合成スレッドから届いた WAV を、種類ごとの行き先へ渡す（deliver はブラウザへ送る口）。"""
+        speculative = message.pop('speculative', False)
+        trace_job = message.pop('trace_job', None)
+        if speculative == 'draft':
+            self.take_draft_audio(message)      # 捨てた下書きの WAV は、ここで消える
+        elif speculative:
+            self.spec_wavs[message.get('text', '')] = base64.b64decode(message['wav'])
+        else:
+            self.trace.mark('tts_done', job=trace_job)
+            deliver(message)
+            self.trace.mark('audio_sent', job=trace_job)
+
+    def take_draft_audio(self, message):
+        """合成スレッドから届いた下書きの WAV。確定済みならすぐ送る。"""
+        serial = message.get('seq')
+        with self.draft_lock:
+            if serial not in self.draft_jobs:
+                return False
+            self.trace.mark('tts_done')
+            if self.draft_jobs[serial] == 'released':
+                del self.draft_jobs[serial]
+                self._send_draft_audio(message)
+            else:
+                self.draft_jobs[serial] = message
+        return True
+
+    def _release_draft(self, serial):
+        with self.draft_lock:
+            if serial not in self.draft_jobs:
+                return
+            message = self.draft_jobs[serial]
+            if message is None:
+                self.draft_jobs[serial] = 'released'
+            else:
+                del self.draft_jobs[serial]
+                self._send_draft_audio(message)
+
+    def _send_draft_audio(self, message):
+        self.send(message)
+        self.trace.mark('audio_sent')
+
+    def _settle_turn_draft(self):
+        """確定時に下書きを使えるか決める。使えないときは残りの音声を足して作り直す。"""
+        if not self.turn_draft:
+            return False
+        if has_speech(self.tick_buf, self.session.user_audio()):
+            reason = 'speech after the draft'
+        elif self.session.finished and not self.session.spec_clauses:
+            reason = 'empty draft'
+        else:
+            return True
+        self._cancel_turn_draft(reason)
+        tick_bytes = self.tick_samples * 2
+        self.tick_buf += b'\x00' * (-len(self.tick_buf) % tick_bytes)
+        self._feed_gemma()
+        return False
+
+    # ---- 最初の文節までの生成 ----
+
+    def _begin_burst(self, minimum):
+        self.burst_used = 0
+        self.burst_min = minimum
+        self.burst_max = max(minimum, self.first_clause_max_tokens)
+
+    def _first_clause_ready(self):
+        self.trace.mark('clause')
+        self.burst_max = min(self.burst_max, self.burst_min)
+
+    @property
+    def bursting(self):
+        return self.burst_used < self.burst_max
+
+    def _generate_first(self, minimum):
+        self._begin_burst(minimum)
+        self._run_burst()
+
+    def _run_burst(self):
+        """最初の文節が確定するまで、届いている token をペース制限なしで処理する。"""
+        count = 0
+        while self.bursting and self.session.generate_one():
+            self.burst_used += 1
+            count += 1
+        self._generate(0)               # 生成が終わっていればターンを閉じる
+        return count
 
     # ---- ターン ----
 
@@ -1210,6 +1496,9 @@ class DuplexEngine:
         # 返答の生成より先に「あなた」の行を確保する。文字起こしは後から同じ行を更新する。
         self.user_chat = self._open_chat('turn', self.chat_turn, self.chat_reply + 1)
         self._start_asr_turn(self.user_chat)
+        self._clear_turn_draft()
+        self.trace.start('voice')
+        self.idle_after_reply = False
         self.correction_chat = None
         self.session.start_user_turn()
         # ATD が発話の始まりに気づく前の数百 ms も、マイクの tail から拾って先頭に入れる。
@@ -1232,7 +1521,16 @@ class DuplexEngine:
     def _finalize_user(self):
         self._end_asr_turn()
         self.chat_reply += 1
-        self.session.finalize_user()
+        self.trace.mark('commit')
+        drafted = self._settle_turn_draft()
+        if drafted:
+            size = self.tick_samples * 2
+            clauses = self.session.commit_turn_draft(
+                [self.tick_buf[i:i + size] for i in range(0, len(self.tick_buf) - size + 1, size)])
+        else:
+            self.session.finalize_user()
+        self.turn_draft = False
+        self.turn_draft_wait = None
         self.mode = 'model'
         self.tick_buf = b''
         self.interjection_buf = b''
@@ -1241,8 +1539,19 @@ class DuplexEngine:
         self.correction_pending = b''
         self.correction_frozen = False
         log.info('turn committed (grace %d chunks)', self.policy.grace_chunks)
-        # 最初の文節は待ち時間になるので、区切りが出るまで少し多めに生成する。
-        self._generate(10)
+        if drafted:
+            self.turn_drafts_used += 1
+            log.info('turn draft committed (%d clauses ready)', len(clauses))
+            for clause in clauses:
+                if clause['serial'] is None:
+                    continue
+                self.playback_pending = True
+                self.chat_reply_clause(clause['spoken'])
+                self._release_draft(clause['serial'])
+            self._run_burst()
+        else:
+            # 最初の文節は待ち時間になるので、区切りが出るまで続けて生成する。
+            self._generate_first(10)
         self.next_token_at = time.monotonic() + self.token_interval
 
     def _barge_in(self):
@@ -1256,6 +1565,8 @@ class DuplexEngine:
             self.ack_text = ack[0]
         self.send(message)
         self.synth.cancel()
+        self._clear_turn_draft()
+        self.trace.start('correction')
         self.playback_pending = False
         self.spec_wavs.clear()
         rollback = self.session.positions_since_snapshot() <= self.rollback_limit
@@ -1402,6 +1713,7 @@ class DuplexEngine:
 
     def _finish_correction(self):
         self._end_asr_turn()
+        self.trace.mark('commit')
         correction = self.correction_buf
         pending = self.correction_pending
         self.correction_pending = b''
@@ -1467,7 +1779,10 @@ class DuplexEngine:
             return
         # 残した文節があるときは、その続きを少しだけ先読みする。
         # 無いときは、前置きを飛ばして変更点に届くまで多めに進める（訂正経路の初回音声）。
-        self._generate(10 if kept else 20)
+        if kept:
+            self._generate(10)
+        else:
+            self._generate_first(20)
         self.next_token_at = time.monotonic() + self.token_interval
         self.correction_buf = b''
 
@@ -1494,7 +1809,9 @@ class DuplexEngine:
             if not self.session.generate_one():
                 break
         if getattr(self.session, 'finished', False):
-            if self.provisional:
+            if self.turn_draft:
+                self.next_token_at = None   # 確定を待つ
+            elif self.provisional:
                 # 確定前のドラフトが先に終わった。ここでは履歴を確定せず、end を待つ。
                 self.draft_active = False
                 self.next_token_at = None
@@ -1503,7 +1820,8 @@ class DuplexEngine:
 
     def pump(self):
         """マイクの到着と切り離して、返答の生成を実時間で進める（EngineServer が定期実行）。"""
-        if self.mode != 'model' or self.generation_done or not self.session.generating:
+        if (self.mode != 'model' and not self.turn_draft) or self.generation_done \
+                or not self.session.generating:
             self.next_token_at = None
             return 0
         if self.collecting and not self.draft_active:
@@ -1511,6 +1829,14 @@ class DuplexEngine:
             return 0
         now = time.monotonic()
         interval = self.draft_interval if self.draft_active else self.token_interval
+        if self.bursting:
+            count = self._run_burst()
+            self.next_token_at = now + interval if self.session.generating else None
+            return count
+        if self.turn_draft:
+            # 続きは確定後に実時間ペースで作る。先に作り切ると、返答中の割り込みを
+            # 訂正として扱えず、外れたときに捨てる合成も増える。
+            return 0
         if self.next_token_at is None:
             self.next_token_at = now + interval
             return 0
@@ -1642,6 +1968,7 @@ class DuplexEngine:
         self.ack_playing = False
         self.ack_started = False
         self.next_token_at = None
+        self.burst_max = 0
         if not self.playing and not self.playback_pending:
             self.generation_done = False
             self.mode = 'idle'
@@ -1653,6 +1980,8 @@ class DuplexEngine:
                 'backchannels': self.policy.backchannels, 'echo_dropped_bytes': self.echo_dropped,
                 'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
                 'provisional': self.provisional,
+                'turn_drafts': self.turn_drafts, 'turn_drafts_used': self.turn_drafts_used,
+                'latency_last': self.trace.last,
                 'kept_clauses': self.kept_clauses,
                 **(self.asr_stream.stats() if self.asr_stream is not None else {}),
                 **getattr(self.session, 'stats', lambda: {})()}
@@ -2605,7 +2934,8 @@ class EngineServer:
 
     def _pump_loop(self):
         while True:
-            time.sleep(0.05)
+            # 最初の文節を待つ間だけ細かく見る（token が届き次第、合成へ渡す）。
+            time.sleep(0.01 if self.engine.bursting else 0.05)
             if self.client is None:
                 continue
             with self.state:
@@ -2805,7 +3135,10 @@ def main():
 
     def on_spec_clause(item):
         # ドラフトの文節は、合成だけ先に済ませて WAV を保持する（まだ表に出さない）。
-        synth.commit(item['spoken'], item['text'], speculative=True)
+        if engine.turn_draft:
+            engine.synthesize_draft(item)
+        else:
+            synth.commit(item['spoken'], item['text'], speculative=True)
 
     transcriber = None
     asr_model = config.get('asr_model', 'parakeet-tdt_ctc-0.6b-ja:q4_k')
@@ -2841,6 +3174,7 @@ def main():
             resolve(magnitude_config.get('tokenizer_dir') or gemma_dir), sidecar,
             base_url=magnitude_base_url,
             max_tokens=int(config.get('max_tokens', 48)), on_clause=on_clause,
+            on_spec_clause=on_spec_clause,
             history_turns=int(config.get('history_turns', 4)), transcriber=transcriber,
             summary_max_chars=int(config.get('summary_max_chars', 400)),
             round_tokens=int(magnitude_config.get('round_tokens', 12)),
@@ -2872,17 +3206,15 @@ def main():
                           keep_clauses=int(config.get('keep_clauses', 4)),
                           provisional_grace_chunks=int(config.get('provisional_grace_chunks', 2)),
                           partial_draft_after_s=float(config.get('partial_draft_after_s', 1.5)),
-                          asr_stream=transcriber if asr_streaming else None)
+                          asr_stream=transcriber if asr_streaming else None,
+                          first_clause_max_tokens=int(config.get('first_clause_max_tokens', 32)),
+                          turn_draft_enabled=bool(config.get('turn_draft_enabled', True)))
     if asr_streaming and transcriber is not None:
         transcriber.on_partial = engine.on_asr_partial
 
-    def on_synth_message(message):
-        if message.pop('speculative', False):
-            engine.spec_wavs[message.get('text', '')] = base64.b64decode(message['wav'])
-        else:
-            server.send(message)
-
-    synth.on_message = on_synth_message
+    synth.on_message = lambda message: engine.on_synth_message(message, server.send)
+    synth.on_start = lambda job: engine.trace.mark('tts_start', job=job)
+    synth.trace_job = lambda: engine.trace.job
     synth.start()
     log.info('speech worker ready in %.1fs (ack %d phrases in %.1fs)',
              synth.startup_s, len(synth.ack_wavs), synth.ack_startup_s or 0.0)

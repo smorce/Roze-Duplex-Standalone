@@ -129,11 +129,16 @@ class MagnitudeAudio:
 class MagnitudeSession:
     """fork した magnitude-engine を、`GemmaSession` と同じ口で使う。"""
 
+    @property
+    def supports_turn_draft(self):
+        """通常ターンの確定前ドラフトを使えるか（互換経路の投げ直しは従来どおりにする）。"""
+        return self.live_kv
+
     def __init__(self, model_dir, audio, base_url='http://127.0.0.1:10101', *,
                  max_tokens=48, round_tokens=12, on_clause=None, history_turns=4,
                  transcriber=None, summary_max_chars=400, temperature=0.0, seed=42,
                  request_timeout=180.0, context_tokens=8192, prefetch_at=2, tokenizer=None,
-                 live_kv=True):
+                 live_kv=True, on_spec_clause=None):
         if tokenizer is None:
             from transformers import AutoTokenizer
             tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
@@ -145,6 +150,7 @@ class MagnitudeSession:
         self.max_tokens = int(max_tokens)
         self.round_tokens = max(1, int(round_tokens))
         self.on_clause = on_clause
+        self.on_spec_clause = on_spec_clause
         self.history_turns = int(history_turns)
         self.transcriber = transcriber
         self.summary_max_chars = int(summary_max_chars)
@@ -229,6 +235,9 @@ class MagnitudeSession:
         self.clause_buf = ''
         self.emitted = ''
         self.speculative = False
+        self.turn_draft = False
+        self.spec_clauses = []
+        self._draft_tail = []
         self.correction_mode = False
         self._generated = 0
         self._snapshot = 0
@@ -303,6 +312,42 @@ class MagnitudeSession:
         self.block_active = False
         self._begin_reply()
 
+    # ---- 通常ターンの確定前ドラフト ----
+
+    def start_turn_draft(self):
+        """ターンの確定を待たずに、ここまでの音声で返答を別 request として作り始める。
+
+        ユーザーの発話中は live request がまだ無い。model ターンを閉じ直す必要は無く、
+        外れたら request ごと捨てて、同じ音声 span から投げ直せばよい。
+        """
+        self.block_active = False
+        self._begin_reply()
+        self.turn_draft = True
+        self.speculative = True
+        self.spec_clauses = []
+
+    def drop_turn_draft(self):
+        """発話が続いた。下書きの request だけ捨て、音声 span は残して追記を続ける。"""
+        self.abort_reply()
+        self.turn_draft = False
+        self.speculative = False
+        self.spec_clauses = []
+        self._generated = 0
+        self.mode = 'user'
+        self.block_active = True
+
+    def commit_turn_draft(self, tail=()):
+        """下書きをそのまま本番の返答にする。戻りは、確定前にできていた文節。
+
+        tail は下書きの後に届いた無音の tick。いまの返答には使わず、訂正で音声を
+        送り直すときに戻す（無いと、元の発話と訂正が間を置かずにつながる）。
+        """
+        clauses, self.spec_clauses = self.spec_clauses, []
+        self._draft_tail = list(tail)
+        self.turn_draft = False
+        self.speculative = False
+        return clauses
+
     def _begin_reply(self):
         keep_live = self.live_kv and self.correction_mode and self._live_id is not None
         if not keep_live:
@@ -338,11 +383,10 @@ class MagnitudeSession:
             self.emitted = ''
             self.response_ids = []
             self.clause_buf = ''
+        if not self.live_kv or self._live_id is None:
+            self._close_live()
         self._queue = []
         self._generated = 0
-        if not self.live_kv or self._live_id is None:
-            self._epoch += 1
-            self._round_active = False
         self._round_stopped = False
         return had
 
@@ -369,6 +413,9 @@ class MagnitudeSession:
         self.speculative = True
         self.correction_mode = True
         self.block_active = True
+        tail, self._draft_tail = self._draft_tail, []
+        for tick in tail:
+            self.append_audio(tick)
         self._pcm_history = b''
         self._audio_pcm = b''
 
@@ -399,11 +446,10 @@ class MagnitudeSession:
             self.emitted = ''
             self.response_ids = []
             self.clause_buf = ''
+        if not self.live_kv or self._live_id is None:
+            self._close_live()
         self._queue = []
         self._generated = 0
-        if not self.live_kv or self._live_id is None:
-            self._epoch += 1
-            self._round_active = False
         self._round_stopped = False
         self.block_active = True
         self.generating = False
@@ -434,7 +480,8 @@ class MagnitudeSession:
             self._finish()
             return False
         self._maybe_start_round()
-        if self._generated == 0:
+        if self._generated == 0 and not self.turn_draft:
+            # 確定前の下書きは待たない（mic の処理を止めず、pump が拾う）。
             # ターン確定直後の 1 回だけは round の完了を待つ。現行 engine の
             # `_finalize_user` → `_generate(10)` が最初の文節をすぐ作るのと同じ役割。
             self._wait_first_round()
@@ -483,9 +530,6 @@ class MagnitudeSession:
                 self._round_active = False
                 self._round_stopped = True
             return
-        finally:
-            if epoch != self._epoch:
-                self._round_active = False
         tokens = [int(t) for t in (result.get('tokens') or [])]
         finish = result.get('finish')
         self.rounds += 1
@@ -505,15 +549,15 @@ class MagnitudeSession:
                                'wall_ms': round(float(result.get('wall_ms') or 0.0), 2),
                                'tokens': len(tokens)})
         self.round_log = self.round_log[-400:]
-        if epoch != self._epoch or not self.generating:
+        with self._state:
+            if epoch != self._epoch:
+                return                  # 次の round が使っている状態には触らない
             self._round_active = False
-            return
-        if tokens:
-            with self._state:
-                self._queue.extend(tokens)
-        if finish == 'stop' or not tokens or len(tokens) < budget:
-            self._round_stopped = True
-        self._round_active = False
+            if not self.generating:
+                return
+            self._queue.extend(tokens)
+            if finish == 'stop' or not tokens or len(tokens) < budget:
+                self._round_stopped = True
         log.info('magnitude round: %d tok (prompt %s cached %s) prefill %s ms decode %s ms '
                  'build %.0f ms post %.0f ms wall %s ms', len(tokens),
                  result.get('prompt_tokens'), result.get('cached_tokens'),
@@ -523,9 +567,10 @@ class MagnitudeSession:
     # ---- 同一 request の KV append / crop ----
 
     def _command(self, payload):
-        if self._live_id is None:
+        live_id = self._live_id
+        if live_id is None:
             return None
-        body = {'id': self._live_id, **payload}
+        body = {'id': live_id, **payload}
         try:
             return self._post_path('/v1/spike/duplex/command', body)
         except Exception as exc:  # noqa: BLE001  追記の失敗で常駐を止めない
@@ -533,21 +578,32 @@ class MagnitudeSession:
             return None
 
     def _close_live(self):
-        live_id = getattr(self, '_live_id', None)
-        if live_id is None:
-            return
-        try:
-            self._command({'cancel': True})
-            self._command({'close': True})
-        except Exception as exc:  # noqa: BLE001  終了処理で常駐を止めない
-            log.debug('magnitude live session close: %s', exc)
-        self._live_id = None
-        self._live_done = True
+        """走っている round を無効にし、live request を閉じる。
+
+        世代の更新と id の取り外しは 1 つのロックで行う。開始の応答や poll の反映も
+        同じロックで世代を確かめるので、捨てた request の id や token は後から入らない。
+        """
+        with self._state:
+            live_id, self._live_id = getattr(self, '_live_id', None), None
+            self._epoch = getattr(self, '_epoch', 0) + 1
+            self._round_active = False
+            if live_id is not None:
+                self._live_done = True
+        if live_id is not None:
+            self._discard_live(live_id)
+
+    def _discard_live(self, live_id):
+        for action in ('cancel', 'close'):
+            try:
+                self._post_path('/v1/spike/duplex/command', {'id': live_id, action: True})
+            except Exception as exc:  # noqa: BLE001  終了処理で常駐を止めない
+                log.debug('magnitude stale session %s: %s', action, exc)
 
     def _send_live_spans(self, before='', after=''):
         """未送信の音声 span だけを、現在の KV の末尾へ追加する。"""
         with self._state:
-            if self._live_id is None or self._live_done:
+            live_id = self._live_id
+            if live_id is None or self._live_done:
                 return
             new = self.spans[self._live_sent:]
             if not new:
@@ -556,7 +612,7 @@ class MagnitudeSession:
             self._live_epoch += 1
             epoch = self._live_epoch
         audio = [{'rows': span['rows'], 'file': span['path']} for span in new]
-        self._command({'before': before, 'audio': audio, 'after': after})
+        self._command({'id': live_id, 'before': before, 'audio': audio, 'after': after})
         log.info('magnitude KV append: %d spans, epoch %d', len(audio), epoch)
 
     def _live_round(self, epoch):
@@ -565,51 +621,31 @@ class MagnitudeSession:
         try:
             prompt, audio = self._build()
             with self._state:
+                if epoch != self._epoch:
+                    return
                 self._live_sent = len(audio)
                 self._live_next = 0
                 self._live_done = False
             result = self._post_path('/v1/spike/duplex/start', {
                 'prompt': prompt, 'audio': audio, 'max_tokens': self.max_tokens,
                 'temperature': self.temperature, 'seed': self.seed, 'cache': False})
-            if epoch != self._epoch:
-                return
             live_id = int(result['id'])
-            self._live_id = live_id
-            self.rounds += 1
+            with self._state:
+                current = epoch == self._epoch
+                if current:
+                    self._live_id = live_id
+                    self.rounds += 1
+            if not current:
+                # 開始の応答を待つ間に捨てられた。id を知るのはここだけなので、ここで閉じる。
+                self._discard_live(live_id)
+                return
             self._send_live_spans()
             while (epoch == self._epoch and not self._live_done
                    and self._live_id == live_id):
                 result = self._post_path('/v1/spike/duplex/poll', {
                     'id': live_id, 'since': self._live_next, 'wait_ms': 100})
-                self._live_next = int(result.get('next') or self._live_next)
-                for event in result.get('events') or []:
-                    if event.get('error'):
-                        raise RuntimeError(event['error'])
-                    tokens = event.get('tokens') or []
-                    epochs = event.get('epochs') or [0] * len(tokens)
-                    with self._state:
-                        self._queue.extend(int(token) for token, token_epoch in zip(tokens, epochs)
-                                           if int(token_epoch) == self._live_epoch)
-                    if event.get('completed'):
-                        usage = event.get('usage') or {}
-                        prompt_ms = float(event.get('prompt_ns') or 0) / 1e6
-                        decode_ms = float(event.get('predicted_ns') or 0) / 1e6
-                        self.prefill_ms.append(round(prompt_ms, 2))
-                        self.decode_ms.append(round(decode_ms, 2))
-                        self.wall_ms.append(round(float(event.get('wall_ms') or 0), 2))
-                        self.cached_tokens.append(int(usage.get('cached_tokens') or 0))
-                        self.round_log.append({
-                            'prompt_tokens': int(usage.get('prompt_tokens') or 0),
-                            'cached_tokens': int(usage.get('cached_tokens') or 0),
-                            'prefill_ms': round(prompt_ms, 2),
-                            'decode_ms': round(decode_ms, 2),
-                            'wall_ms': round(float(event.get('wall_ms') or 0), 2),
-                            'tokens': int(usage.get('completion_tokens') or 0)})
-                        self._live_done = True
-                        self._round_stopped = True
-                if not (result.get('events') or []) and result.get('done'):
-                    self._live_done = True
-                    self._round_stopped = True
+                if not self._apply_poll(epoch, live_id, result):
+                    return
         except Exception as exc:  # noqa: BLE001  1 回の失敗で常駐を止めない
             # A session closed on purpose (reset / abort) must not count as an
             # engine error: the poll after `close` is expected to fail.
@@ -618,13 +654,50 @@ class MagnitudeSession:
                 self.errors += 1
             else:
                 log.debug('magnitude live round closed: %s', exc)
-            if epoch == self._epoch:
-                self._round_stopped = True
+            with self._state:
+                if epoch == self._epoch:
+                    self._round_stopped = True
         finally:
-            if epoch == self._epoch:
-                self._round_active = False
+            with self._state:
+                if epoch == self._epoch:
+                    self._round_active = False
             log.info('magnitude live round stopped after %.0f ms',
                      (time.perf_counter() - started) * 1000)
+
+    def _apply_poll(self, epoch, live_id, result):
+        """poll の応答を反映する。待つ間に捨てられた request の応答なら、何も触らず False。"""
+        with self._state:
+            if epoch != self._epoch or self._live_id != live_id:
+                return False
+            self._live_next = int(result.get('next') or self._live_next)
+            for event in result.get('events') or []:
+                if event.get('error'):
+                    raise RuntimeError(event['error'])
+                tokens = event.get('tokens') or []
+                epochs = event.get('epochs') or [0] * len(tokens)
+                self._queue.extend(int(token) for token, token_epoch in zip(tokens, epochs)
+                                   if int(token_epoch) == self._live_epoch)
+                if event.get('completed'):
+                    usage = event.get('usage') or {}
+                    prompt_ms = float(event.get('prompt_ns') or 0) / 1e6
+                    decode_ms = float(event.get('predicted_ns') or 0) / 1e6
+                    self.prefill_ms.append(round(prompt_ms, 2))
+                    self.decode_ms.append(round(decode_ms, 2))
+                    self.wall_ms.append(round(float(event.get('wall_ms') or 0), 2))
+                    self.cached_tokens.append(int(usage.get('cached_tokens') or 0))
+                    self.round_log.append({
+                        'prompt_tokens': int(usage.get('prompt_tokens') or 0),
+                        'cached_tokens': int(usage.get('cached_tokens') or 0),
+                        'prefill_ms': round(prompt_ms, 2),
+                        'decode_ms': round(decode_ms, 2),
+                        'wall_ms': round(float(event.get('wall_ms') or 0), 2),
+                        'tokens': int(usage.get('completion_tokens') or 0)})
+                    self._live_done = True
+                    self._round_stopped = True
+            if not (result.get('events') or []) and result.get('done'):
+                self._live_done = True
+                self._round_stopped = True
+            return True
 
     def _post(self, payload):
         return self._post_path('/v1/spike/audio', payload)
@@ -678,6 +751,13 @@ class MagnitudeSession:
         if not helper.strip_tags(clause, self.gestures).strip():
             return  # 身ぶりタグだけの文節は合成しない
         log.info('clause: %s', clause[:80])
+        if self.turn_draft:
+            # まだ表に出さない。合成だけ先に始め、確定時に使う。
+            item = {'text': clause, 'spoken': helper.strip_tags(clause, self.gestures)}
+            self.spec_clauses.append(item)
+            if self.on_spec_clause is not None:
+                self.on_spec_clause(item)
+            return
         if self.speculative:
             # 捨てる前提の下書き。ここでは合成しない（keep_speculative が空のため）。
             return

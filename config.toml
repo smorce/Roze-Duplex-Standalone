@@ -19,6 +19,11 @@ provisional_grace_chunks = 2
 partial_draft_after_s = 1.5
 tokens_per_second = 6.25
 draft_tokens_per_second = 16.0
+# 最初の文節が出るまで、この token 数を上限にペース制限なしで生成する。
+first_clause_max_tokens = 32
+# 発話の終わりらしい合図（EAGER / END）で返答と最初の合成を先に始め、確定したらそのまま使う。
+# 発話が続いたら下書きだけ捨てる。確定の時期（grace_chunks）は変わらない。Magnitude live_kv のみ。
+turn_draft_enabled = true
 max_tokens = 48
 
 # bnb-4bit target + 通常 assistant の MTP（S7 の k=2 + prime）。
@@ -67,7 +72,8 @@ speech_codec_decoder = "fast-24k"
 # ロゼの声はツンデレ少女で固定する。Irodori-TTS v5 は感情指定だけだと棒読みに
 # なりやすいため、Style caption（話し方）＋文頭の [] 演技タグ＋ <> 囲みタグの
 # 合わせ技にする。強すぎる場合は speech_wrap_tag を外すかタグを減らす。
-speech_instructions = "20歳くらいのツンデレ型アンドロイド少女が、感情の起伏激しく話している。照れると言葉に詰まりながら早口にまくし立て、拗ねるとぶっきらぼうに、嬉しいと弾むように話す。短く歯切れよく、語尾は強めで、ところどころ「っ」と詰まる。"
+# caption は長いほど合成開始が遅い。声が変わらない範囲（seed 差より小さい音色差）で縮めている。
+speech_instructions = "20歳くらいのツンデレ型アンドロイド少女が、感情の起伏激しく話している。短く歯切れよく、語尾は強めで、ところどころ「っ」と詰まる。"
 speech_tag_prefix = "[sulky, pouting, shy, flustered, proud, smug]"
 speech_wrap_tag = "forceful"
 # ロゼの参照音声（2026-12-22 のツンデレ調整サンプル D を voice 化）。音声ファイルは
