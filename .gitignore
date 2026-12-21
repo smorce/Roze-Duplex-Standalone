@@ -14,10 +14,9 @@ playwright-report/
 models/
 *.safetensors
 *.gguf
+!assets/reference.voice.gguf
 *.ckpt
 *.pth
-assets/reference.wav
-assets/reference.voice.gguf
 
 # ローカル設定と秘密情報。
 .env

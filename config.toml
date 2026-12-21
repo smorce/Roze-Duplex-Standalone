@@ -71,7 +71,7 @@ speech_instructions = "20歳くらいのツンデレ型アンドロイド少女�
 speech_tag_prefix = "[sulky, pouting, shy, flustered, proud, smug]"
 speech_wrap_tag = "forceful"
 # ロゼの参照音声（2026-12-22 のツンデレ調整サンプル D を voice 化）。音声ファイルは
-# 配布しない（.gitignore 済み）。ファイルが無い環境では参照なしで起動する。
+# 公開リポジトリに同梱。ファイルが無い環境では参照なしで起動する。
 # 作り直し: irodori-cpu voice --model irodori-tts-v5-mf assets/reference.wav assets/reference.voice.gguf
 speech_reference = "assets/reference.voice.gguf"
 mic_gate_while_playing = false
