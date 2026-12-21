@@ -42,6 +42,19 @@ def test_irodori_cpu_worker_command_keeps_speech_protocol_but_has_no_device():
     assert synth.backend == 'irodori-cpu'
 
 
+def test_tts_text_combines_style_tags_and_wrap():
+    synth = OP.ClauseSynthesizer(
+        'irodori-cpu', 'irodori-tts-v5-mf', backend='irodori-cpu',
+        instructions='ツンデレ少女が照れを隠して話している。',
+        tag_prefix='[sulky, pouting, shy, flustered]', wrap_tag='forceful')
+    assert synth._tts_text('別に。') == \
+        '[sulky, pouting, shy, flustered] <forceful>別に。</forceful>'
+    plain = OP.ClauseSynthesizer('irodori-cpu', 'irodori-tts-v5-mf',
+                                 backend='irodori-cpu')
+    assert plain._tts_text('別に。') == '別に。'
+    assert plain.instructions is None
+
+
 def pcm(samples):
     return b'\x01\x00' * samples
 
