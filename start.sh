@@ -8,6 +8,17 @@ if [[ "${1:-}" == "--config" ]]; then
   CONFIG="$2"
   shift 2
 fi
+# engine 用 Python を解決して子スクリプトへ渡す。ROZE_PYTHON は server 用なので
+# engine には使わない（依存が違う）。未指定時はリポジトリ内 .venv-engine、
+# 次に実測済みのリポジトリ外環境（README 参照）を探す。
+if [[ -z "${DUPLEX_PYTHON:-}" ]]; then
+  if [[ -x "$HERE/.venv-engine/bin/python" ]]; then
+    DUPLEX_PYTHON="$HERE/.venv-engine/bin/python"
+  elif [[ -x "$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ]]; then
+    DUPLEX_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python"
+  fi
+fi
+[[ -n "${DUPLEX_PYTHON:-}" ]] && export DUPLEX_PYTHON
 PYTHON="${DUPLEX_PYTHON:-${ROZE_PYTHON:-$HERE/.venv-engine/bin/python}}"
 if [[ ! -x "$PYTHON" ]]; then
   PYTHON="$(command -v python3)"

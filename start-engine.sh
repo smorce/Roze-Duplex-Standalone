@@ -3,6 +3,10 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${DUPLEX_PYTHON:-$HERE/.venv-engine/bin/python}"
+if [[ ! -x "$PYTHON" && -x "$HOME/env2/work/aituber-fullduplex/.venv/bin/python" ]]; then
+  # 実測済み環境がリポジトリ外にある構成（README の既存環境を使う場合）。
+  PYTHON="$HOME/env2/work/aituber-fullduplex/.venv/bin/python"
+fi
 if [[ ! -x "$PYTHON" ]]; then
   echo "engine 用 Python がありません: $PYTHON" >&2
   echo "README の engine 環境構築を行うか、DUPLEX_PYTHON を指定してください。" >&2

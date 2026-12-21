@@ -3,13 +3,22 @@ WSL2のターミナルで、リポジトリのフォルダから1本で起動で
 起動:
 ```
 cd "/mnt/c/Users/kbpsh/OneDrive/ドキュメント/Playground/Roze-Duplex-Standalone"
-ROZE_PYTHON="$HOME/env2/work/aituber-fullduplex/.venv-server/bin/python" ./start.sh
+./start.sh
 ```
-これでMagnitude、engine＋音声sidecar、Webサーバーが順に立ち上がります。readyになったらブラウザで http://127.0.0.1:17963 を開いてください。
+これでMagnitude、engine＋音声sidecar、Webサーバーが順に立ち上がります。engine 用と server 用の
+Python は、リポジトリ内の `.venv-engine` / `.venv-server`、なければ実測済みの
+`$HOME/env2/work/aituber-fullduplex/.venv` / `.venv-server` を自動で使います。
+別の環境を使う場合は `DUPLEX_PYTHON`（engine 用）と `ROZE_PYTHON`（server 用）を指定してください。
+readyになったらブラウザで http://127.0.0.1:17963 を開いてください。
 
 停止は、起動したターミナルで Ctrl+C を1回です。全プロセスが閉じます。
 
-いま既にこちらで起動済みのものが動いているので、試すだけならブラウザを開くだけで大丈夫ですシロ〜。
+PowerShell から起動する場合は、リポジトリのフォルダで次を実行します（実体は WSL2 内の
+`./start.sh` を呼ぶラッパーです。ディストリビューション名が違う場合は `-Distro` で指定）。
+
+```powershell
+.\start.ps1
+```
 
 
 # Roze Duplex Standalone
