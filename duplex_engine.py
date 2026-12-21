@@ -77,18 +77,32 @@ def trim_partial_tag(text):
     return PARTIAL_TAG.sub('', text)
 
 
+PUNCT_ONLY = re.compile(r'^[。、！？!?…\s]+$')
+
+
 def split_clauses(text, flush=False):
-    """生成中の文を読み上げの単位に分ける。戻りは (確定した文節のリスト, 残り)。"""
+    """生成中の文を読み上げの単位に分ける。戻りは (確定した文節のリスト, 残り)。
+
+    「!!」のように句読点が連続する場合は前の文節へ付ける。句読点だけの文節を
+    合成すると、テキストに無い吐息のような音が入るため。
+    """
     clauses, start = [], 0
     for match in CLAUSE_END.finditer(text):
         end = match.end()
         piece = text[start:end].strip()
         if piece:
-            clauses.append(piece)
+            if clauses and PUNCT_ONLY.match(piece):
+                clauses[-1] += piece
+            else:
+                clauses.append(piece)
         start = end
     rest = text[start:]
     if flush and rest.strip():
-        clauses.append(rest.strip())
+        piece = rest.strip()
+        if clauses and PUNCT_ONLY.match(piece):
+            clauses[-1] += piece
+        else:
+            clauses.append(piece)
         rest = ''
     return clauses, rest
 
@@ -256,6 +270,10 @@ class ClauseSynthesizer:
 
     def commit(self, spoken, tagged, *, speculative=False):
         """合成を予約する。spoken は読み上げる文（タグ除去済み）、tagged は身ぶりタグ付きの文。"""
+        if PUNCT_ONLY.match(spoken or ''):
+            # 「!」だけの文節（文節分割をまたいだ連続句読点）は合成しない。
+            # 演技タグ付きで合成するとテキストに無い音が入る。
+            return None
         with self.lock:
             self.serial += 1
             item = (self.serial, self.epoch, spoken, tagged, bool(speculative))

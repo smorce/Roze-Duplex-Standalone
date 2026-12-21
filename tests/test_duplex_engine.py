@@ -275,6 +275,19 @@ def test_split_clauses_flush_emits_tail():
     assert OP.split_clauses('まだ途中', flush=True) == (['まだ途中'], '')
 
 
+def test_split_clauses_merges_consecutive_punctuation():
+    clauses, rest = OP.split_clauses('変なこと聞かないでっ!!私のことはロゼって呼んでちょうだいっ!!')
+    assert clauses == ['変なこと聞かないでっ!!', '私のことはロゼって呼んでちょうだいっ!!']
+    assert rest == ''
+
+
+def test_punctuation_only_clause_is_not_synthesized():
+    synth = OP.ClauseSynthesizer('irodori-cpu', 'irodori-tts-v5-mf',
+                                 backend='irodori-cpu')
+    assert synth.commit('!', '!') is None
+    assert synth.q.empty()
+
+
 def test_strip_tags_removes_all_gesture_tags():
     text = '[deny]違うわよ。[alt_smile][unknown]そう'
     assert OP.strip_tags(text, ['deny', 'smile']) == '違うわよ。そう'
