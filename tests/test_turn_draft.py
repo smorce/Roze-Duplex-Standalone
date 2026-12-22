@@ -287,7 +287,7 @@ def test_latency_trace_reports_the_order_of_events(caplog):
     engine.feed_mic(QUIET * 3)
     last = engine.stats()['latency_last']
     assert last['kind'] == 'voice' and last['drafted'] is True and last['end'] == 0
-    assert set(OP.LatencyTrace.ORDER) <= set(last)
+    assert set(OP.LatencyTrace.ORDER) - {'ack_sent'} <= set(last)   # ack_sent は確定前の相づちを出したときだけ
     assert last['clause'] <= last['tts_start'] <= last['tts_done'] <= last['audio_sent']
     assert any(r.message.startswith('latency voice') for r in caplog.records)
 

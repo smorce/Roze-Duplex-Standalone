@@ -60,6 +60,14 @@ CLAUSE_END = re.compile(r'[。、！？!?\n]')
 TAG = re.compile(r'\[([a-z_]{1,20})\]')
 PARTIAL_TAG = re.compile(r'\[[a-z_]{0,20}$')
 
+# 確定前（END の猶予中）に先に鳴らす短い相づち。本文より前に鳴り終わる長さのものだけ使う。
+DEFAULT_PRE_ACK_PHRASES = (
+    'うん。',
+    'ええ。',
+    'うんうん。',
+    'そうね。',
+)
+
 # 割り込み直後に返す短い相づち。毎回同じにならないよう、起動時に全部合成して順番に使う。
 DEFAULT_ACK_PHRASES = (
     'ん？',
@@ -183,7 +191,7 @@ def has_speech(pcm, reference, floor=40.0):
 class LatencyTrace:
     """1 ターンの「発話の終わり → 最初の音声」を 1 行のログで追う。"""
 
-    ORDER = ('eager', 'end', 'draft', 'commit', 'clause', 'tts_start', 'tts_done', 'audio_sent')
+    ORDER = ('eager', 'end', 'ack_sent', 'draft', 'commit', 'clause', 'tts_start', 'tts_done', 'audio_sent')
     DRAFT = ('draft', 'clause', 'tts_start', 'tts_done')
 
     def __init__(self):
@@ -229,6 +237,15 @@ class LatencyTrace:
             self.job += 1
             for name in self.DRAFT:
                 self.marks.pop(name, None)
+
+
+CHUNK_S = 0.32               # ATD の 1 chunk
+
+
+def _wav_seconds(wav):
+    """16-bit mono WAV（44 byte ヘッダ）の長さ。サンプルレートはヘッダから読む。"""
+    rate = int.from_bytes(wav[24:28], 'little') if len(wav) >= 44 else 0
+    return (len(wav) - 44) / 2 / rate if rate > 0 else 0.0
 
 
 def _rms_dbfs(pcm):
@@ -409,7 +426,8 @@ class ClauseSynthesizer:
 
     def __init__(self, binary, model, device='gpu', steps=24, reference=None, seed=42,
                  threads=14, on_message=None, ack_phrases=None, backend='speech',
-                 codec_decoder=None, instructions=None, tag_prefix=None, wrap_tag=None):
+                 codec_decoder=None, instructions=None, tag_prefix=None, wrap_tag=None,
+                 pre_ack_phrases=None):
         self.binary = os.path.expanduser(binary)
         self.model = model
         self.backend = backend
@@ -442,6 +460,8 @@ class ClauseSynthesizer:
         self.ack_phrases = list(ack_phrases or DEFAULT_ACK_PHRASES)
         self.ack_wavs = []          # [(text, wav)]。起動時に合成して、割り込みで即返す。
         self.ack_startup_s = None
+        self.pre_ack_phrases = list(pre_ack_phrases or ())    # 空なら起動時に合成しない
+        self.pre_ack_wavs = []      # [(text, wav)]。END の猶予中に先に鳴らす相づち。
         self.thread = threading.Thread(target=self._synth_loop, daemon=True)
 
     def start(self):
@@ -477,6 +497,10 @@ class ClauseSynthesizer:
             wav, _timing = self._synthesize('ack_%d' % index, text, self.epoch)
             if wav is not None:
                 self.ack_wavs.append((text, wav))
+        for index, text in enumerate(self.pre_ack_phrases):
+            wav, _timing = self._synthesize('pre_ack_%d' % index, text, self.epoch)
+            if wav is not None:
+                self.pre_ack_wavs.append((text, wav))
         self.ack_startup_s = round(time.perf_counter() - t_ack, 3)
         self.thread.start()
 
@@ -1139,7 +1163,9 @@ class DuplexEngine:
                  mic_gate_while_playing=False, rollback_limit=320, ack_enabled=True,
                  keep_clause_min_logprob=-0.9, keep_clauses=4,
                  provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None,
-                 first_clause_max_tokens=10, turn_draft_enabled=True):
+                 first_clause_max_tokens=10, turn_draft_enabled=True,
+                 pre_ack_enabled=False, pre_ack_min_chunks=4, pre_ack_every=2,
+                 pre_ack_margin_s=0.35):
         self.atd = atd
         self.session = session
         self.synth = synth
@@ -1211,6 +1237,17 @@ class DuplexEngine:
         self.ack_kept = 0
         self.ack_trail = ''
         self.ack_index = 0
+        # 確定前の相づち。発話頭の誤 EAGER を避けて END だけで出し、毎ターンにはしない。
+        self.pre_ack_enabled = pre_ack_enabled
+        self.pre_ack_min_chunks = pre_ack_min_chunks
+        self.pre_ack_every = max(1, pre_ack_every)
+        self.pre_ack_margin_s = pre_ack_margin_s
+        self.pre_ack_index = 0
+        self.pre_ack_sent = False       # このターンで出したか
+        self.pre_ack_skip = 0           # 次に出せるまでに飛ばすターン数
+        self.pre_acks = 0
+        self.pre_ack_seq = 0
+        self.turn_start_chunk = 0
         self.spec_wavs = {}
         self.direct_seq = 0
         self.kept_clauses = 0
@@ -1424,6 +1461,8 @@ class DuplexEngine:
             if not self.turn_draft:
                 self.tick_buf = b''
             self.interjection_buf = b''
+        if event == END and self.mode == 'user' and decision is None:
+            self._maybe_pre_ack()
         if self.collecting:
             # 割り込み直後の音声（taken の判定に使った chunk を含む）を訂正として溜める。
             self._add_correction_audio(step, event)
@@ -1639,7 +1678,38 @@ class DuplexEngine:
 
     # ---- ターン ----
 
+    def _maybe_pre_ack(self):
+        """通常ターンの END（猶予の開始）で、本文より前に鳴り終わる相づちを 1 回だけ送る。"""
+        if not self.pre_ack_enabled or self.pre_ack_sent:
+            return
+        if self.chunk - self.turn_start_chunk < self.pre_ack_min_chunks:
+            return      # 短い発話（誤 EAGER が集中する発話頭）には出さない
+        if self.pre_ack_skip > 0:
+            return
+        wavs = getattr(self.synth, 'pre_ack_wavs', None) or []
+        # 最初の本文は早くても猶予の満了（grace_chunks × 320ms）後に届く。それより前に鳴り終わる
+        # 長さのものだけ使い、本文を遅らせたり重ねたりしない。
+        budget = self.policy.grace_chunks * CHUNK_S - self.pre_ack_margin_s
+        usable = [item for item in wavs if _wav_seconds(item[1]) <= budget]
+        if not usable:
+            return
+        text, wav = usable[self.pre_ack_index % len(usable)]
+        self.pre_ack_index += 1
+        self.pre_ack_sent = True
+        self.pre_ack_skip = self.pre_ack_every - 1
+        self.pre_acks += 1
+        self.pre_ack_seq += 1
+        self.trace.mark('ack_sent')
+        self.send({'type': 'clause', 'seq': 'pre_ack_%d' % self.pre_ack_seq, 'text': text,
+                   'spoken': text, 'pre_ack': True,
+                   'wav': base64.b64encode(wav).decode('ascii')})
+        log.info('pre-ack sent at end (%r, %.2fs, chunk %d)', text, _wav_seconds(wav), self.chunk)
+
     def _start_user_turn(self):
+        if not self.pre_ack_sent and self.pre_ack_skip > 0:
+            self.pre_ack_skip -= 1
+        self.pre_ack_sent = False
+        self.turn_start_chunk = self.chunk
         self.chat_turn += 1
         self.chat_corrected = False
         # 返答の生成より先に「あなた」の行を確保する。文字起こしは後から同じ行を更新する。
@@ -2130,7 +2200,7 @@ class DuplexEngine:
                 'grace_cancelled': self.policy.grace_cancelled, 'barge_ins': self.policy.barge_ins,
                 'backchannels': self.policy.backchannels, 'echo_dropped_bytes': self.echo_dropped,
                 'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
-                'ack_kept_bytes': self.ack_kept,
+                'ack_kept_bytes': self.ack_kept, 'pre_acks': self.pre_acks,
                 'provisional': self.provisional,
                 'turn_drafts': self.turn_drafts, 'turn_drafts_used': self.turn_drafts_used,
                 'latency_last': self.trace.last,
@@ -3264,6 +3334,10 @@ def main():
         # 参照音声は配布しないため、無い環境では参照なしで起動する。
         log.warning('参照音声がありません（参照なしで起動します）: %s', speech_reference)
         speech_reference = None
+    # 確定前の相づちは、使うときだけ起動時に合成する（off なら従来の起動と同じ）。
+    pre_ack_enabled = bool(config.get('pre_ack_enabled', False))
+    pre_ack_phrases = (config.get('pre_ack_phrases') or DEFAULT_PRE_ACK_PHRASES) \
+        if pre_ack_enabled else ()
     synth = ClauseSynthesizer(
         tts_binary,
         config.get('speech_model', 'irodori-tts:q8_0'),
@@ -3273,6 +3347,7 @@ def main():
         seed=int(config.get('speech_seed', 42)),
         threads=int(config.get('speech_threads', 14)),
         ack_phrases=config.get('ack_phrases'), backend=tts_backend,
+        pre_ack_phrases=pre_ack_phrases,
         codec_decoder=config.get('speech_codec_decoder'),
         instructions=config.get('speech_instructions'),
         tag_prefix=config.get('speech_tag_prefix'),
@@ -3361,7 +3436,10 @@ def main():
                           partial_draft_after_s=float(config.get('partial_draft_after_s', 1.5)),
                           asr_stream=transcriber if asr_streaming else None,
                           first_clause_max_tokens=int(config.get('first_clause_max_tokens', 32)),
-                          turn_draft_enabled=bool(config.get('turn_draft_enabled', True)))
+                          turn_draft_enabled=bool(config.get('turn_draft_enabled', True)),
+                          pre_ack_enabled=pre_ack_enabled,
+                          pre_ack_min_chunks=int(config.get('pre_ack_min_chunks', 4)),
+                          pre_ack_every=int(config.get('pre_ack_every', 2)))
     if asr_streaming and transcriber is not None:
         transcriber.on_partial = engine.on_asr_partial
 
@@ -3371,6 +3449,9 @@ def main():
     synth.start()
     log.info('speech worker ready in %.1fs (ack %d phrases in %.1fs)',
              synth.startup_s, len(synth.ack_wavs), synth.ack_startup_s or 0.0)
+    if pre_ack_enabled:
+        log.info('pre-ack phrases: %s', ', '.join('%s %.2fs' % (text, _wav_seconds(wav))
+                                                  for text, wav in synth.pre_ack_wavs))
 
     torch = getattr(session, 'torch', None)
     hello = lambda: {'type': 'ready', 'speech_startup_s': synth.startup_s,

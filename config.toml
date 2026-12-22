@@ -36,6 +36,13 @@ summary_max_chars = 400
 
 ack_enabled = true
 ack_phrases = ["ん？", "あら？", "なあに？", "どうしたの？", "ん、なあに？", "こぶたちゃん？"]
+# 確定前の相づち: 通常ターンの END（猶予の開始）で、本文より前に鳴り終わるものを先に鳴らす。
+# 既定 off: 回り込み（AEC なし）で相づちの声が発話音声に入り本文が遅れる問題が未解決。
+# 発話が pre_ack_min_chunks（×320ms）未満なら出さず、pre_ack_every ターンに 1 回まで。
+pre_ack_enabled = false
+pre_ack_phrases = ["うん。", "ええ。", "うんうん。", "そうね。"]
+pre_ack_min_chunks = 4
+pre_ack_every = 2
 keep_clauses = 4
 keep_clause_min_logprob = -0.9
 
