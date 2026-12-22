@@ -18,21 +18,24 @@
   Object.values(eyeUrls).forEach((url) => { const i = new Image(); i.src = url; });
 
   let eyeShift = { x: 0, y: 0 };
+  let hideEyesTimer;
   let nodUntil = 0;
   let nodStart = 0;
 
   function showEyes(kind, ms) {
+    // 前の表情を消すタイマーが次の表情まで消さないようにする。
+    clearTimeout(hideEyesTimer);
     eyes.src = eyeUrls[kind];
     eyes.hidden = false;
-    if (ms) setTimeout(() => { eyes.hidden = true; }, ms);
+    if (ms) hideEyesTimer = setTimeout(() => { eyes.hidden = true; }, ms);
   }
 
   function blink() {
     // サッカード: 瞬きの直前に瞳だけ 1〜3px ずらして戻す。
     eyeShift = { x: (Math.random() * 4 - 2), y: (Math.random() * 2 - 1) };
     setTimeout(() => { eyeShift = { x: 0, y: 0 }; }, 140);
-    showEyes('half', 70);
-    setTimeout(() => showEyes('closed', 100), 70);
+    showEyes('half');
+    setTimeout(() => showEyes('closed'), 70);
     setTimeout(() => showEyes('half', 70), 170);
     setTimeout(blink, 2800 + Math.random() * 2700);
   }

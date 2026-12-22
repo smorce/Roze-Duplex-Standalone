@@ -57,9 +57,10 @@ button { cursor: pointer; }
 
 .rose-eyes {
   position: absolute;
-  left: 35.0%;
-  top: 21.2%;
-  width: 29.8%;
+  /* idle.png（1485 × 1059）上の切り出し範囲は (580, 296) から 310 × 100。 */
+  left: calc(100% * 580 / 1485);
+  top: calc(100% * 296 / 1059);
+  width: calc(100% * 310 / 1485);
   user-select: none;
   -webkit-user-drag: none;
 }
