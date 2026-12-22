@@ -31,7 +31,8 @@
     if (ms) hideEyesTimer = setTimeout(() => { eyes.hidden = true; }, ms);
   }
 
-  function blink() {
+  function blink(scheduleNext = true) {
+    if (blinking) return;
     blinking = true; // 閉じ切るまで他の目表示で割り込まない
     // サッカード: 瞬きの直前に瞳だけ 1〜3px ずらして戻す。
     eyeShift = { x: (Math.random() * 4 - 2), y: (Math.random() * 2 - 1) };
@@ -39,7 +40,7 @@
     showEyes('half');
     setTimeout(() => showEyes('closed'), 70);
     setTimeout(() => { showEyes('half', 70); blinking = false; }, 170);
-    setTimeout(blink, 2800 + Math.random() * 2700);
+    if (scheduleNext) setTimeout(blink, 3200 + Math.random() * 2800);
   }
   setTimeout(blink, 1600);
 
@@ -47,7 +48,7 @@
     if (blinking) { setTimeout(micro, 900); return; }
     const pick = Math.random();
     if (pick < 0.45) {
-      blink(); // 半目で止めず、閉じ切る瞬きにする
+      blink(false); // 半目で止めず、閉じ切る瞬きにする（周期は増やさない）
     } else if (pick < 0.7) {
       showEyes('wide', 320);
     } else {
