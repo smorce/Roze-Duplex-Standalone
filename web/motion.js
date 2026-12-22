@@ -11,9 +11,9 @@
 
 
   const eyeUrls = {
-    half: '/assets/eyes-half.jpg',
-    closed: '/assets/eyes-closed.jpg',
-    wide: '/assets/eyes-wide.jpg',
+    half: '/assets/eyes-half-band.png',
+    closed: '/assets/eyes-closed-band.png',
+    wide: '/assets/eyes-wide-band.png',
   };
   Object.values(eyeUrls).forEach((url) => { const i = new Image(); i.src = url; });
 

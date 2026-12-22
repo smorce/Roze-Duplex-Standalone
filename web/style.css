@@ -57,11 +57,9 @@ button { cursor: pointer; }
 
 .rose-eyes {
   position: absolute;
-  left: 0.5%;
-  top: 0;
-  width: 98.7%;
-  -webkit-mask-image: linear-gradient(to bottom, black 80%, transparent 99%);
-  mask-image: linear-gradient(to bottom, black 80%, transparent 99%);
+  left: 35.0%;
+  top: 21.2%;
+  width: 29.8%;
   user-select: none;
   -webkit-user-drag: none;
 }
