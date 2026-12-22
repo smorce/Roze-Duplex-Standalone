@@ -38,6 +38,28 @@ button { cursor: pointer; }
   background: #e9edf2;
 }
 
+.rose-frame {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-origin: 50% 88%;
+  will-change: transform;
+}
+
+.rose-eyes {
+  position: absolute;
+  left: 0.5%;
+  top: 0;
+  width: 98.7%;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.rose-twintails {
+  transform-origin: 50% 12%;
+  will-change: transform;
+}
+
 .rose-image {
   position: absolute;
   inset: 0;
