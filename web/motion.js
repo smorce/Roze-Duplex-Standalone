@@ -47,7 +47,7 @@
     if (blinking) { setTimeout(micro, 900); return; }
     const pick = Math.random();
     if (pick < 0.45) {
-      showEyes('half', 420); // 眉を寄せる代わりの半目
+      blink(); // 半目で止めず、閉じ切る瞬きにする
     } else if (pick < 0.7) {
       showEyes('wide', 320);
     } else {
