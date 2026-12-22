@@ -338,6 +338,7 @@ def test_cancel_targets_only_the_clause_being_synthesized():
 
     synth = object.__new__(OP.ClauseSynthesizer)
     synth.lock = threading.Lock()
+    synth.delivery = threading.RLock()
     synth.q = queue.Queue()
     synth.epoch = 0
     synth.active_id = 'c1_0'
@@ -1207,7 +1208,7 @@ def test_text_input_interrupts_the_current_reply_without_clearing_chat_numbers()
     engine.feed_mic(chunk(5))
     assert engine.submit_text('別の話をしよう。') is True
     assert {'type': 'interrupt', 'reason': 'text_input'} in sent
-    assert synth.cancelled == 1
+    assert synth.cancelled
     assert (engine.chat_turn, engine.chat_reply) == (2, 2)
     assert session.events[-1] == ('start_text_turn', '別の話をしよう。')
 

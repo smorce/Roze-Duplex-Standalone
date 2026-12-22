@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import array
 import base64
+import collections
 import functools
 import io
 import json
@@ -31,6 +32,8 @@ import threading
 import time
 import wave
 from pathlib import Path
+
+from interjections import ClipCache, InterjectionBank
 
 log = logging.getLogger('duplex-engine')
 
@@ -101,13 +104,38 @@ def trim_partial_tag(text):
 PUNCT_ONLY = re.compile(r'^[。、！？!?…\s]+$')
 
 
-def split_clauses(text, flush=False):
+def pause_after(spoken, sentence_s, comma_s):
+    """文節の後に置く無音の秒数。文末記号と読点だけを対象にする。"""
+    last = (spoken or '').rstrip()[-1:]
+    if last and last in '。！？!?':
+        return sentence_s
+    return comma_s if last == '、' else 0.0
+
+
+def pad_wav(wav, seconds):
+    """16bit mono WAV の末尾に無音を足す。"""
+    if seconds <= 0:
+        return wav
+    with wave.open(io.BytesIO(wav), 'rb') as source:
+        params, pcm = source.getparams(), source.readframes(source.getnframes())
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as out:
+        out.setparams(params)
+        out.writeframes(pcm + bytes(round(seconds * params.framerate)
+                                    * params.sampwidth * params.nchannels))
+    return buf.getvalue()
+
+
+def split_clauses(text, flush=False, hold=None):
     """生成中の文を読み上げの単位に分ける。戻りは (確定した文節のリスト, 残り)。
 
     「!!」のように句読点が連続する場合は前の文節へ付ける。句読点だけの文節を
     合成すると、テキストに無い吐息のような音が入るため。
+
+    hold(文節) が真の文節は、後ろに記号以外の文字が届くまで残りに置く。「はぁ！！」と「？」が
+    別の token で届いても、まとめて届いたときと同じ文節になる（生成の終わりでは残りを出す）。
     """
-    clauses, start = [], 0
+    clauses, start, last = [], 0, 0
     for match in CLAUSE_END.finditer(text):
         end = match.end()
         piece = text[start:end].strip()
@@ -116,8 +144,12 @@ def split_clauses(text, flush=False):
                 clauses[-1] += piece
             else:
                 clauses.append(piece)
+                last = start
         start = end
     rest = text[start:]
+    if (hold is not None and not flush and clauses
+            and (not rest.strip() or PUNCT_ONLY.match(rest)) and hold(clauses[-1])):
+        return clauses[:-1], text[last:]
     if flush and rest.strip():
         piece = rest.strip()
         if clauses and PUNCT_ONLY.match(piece):
@@ -509,7 +541,8 @@ class ClauseSynthesizer:
     def __init__(self, binary, model, device='gpu', steps=24, reference=None, seed=42,
                  threads=14, on_message=None, ack_phrases=None, backend='speech',
                  codec_decoder=None, instructions=None, tag_prefix=None, wrap_tag=None,
-                 pre_ack_phrases=None):
+                 pre_ack_phrases=None, pause_sentence_s=0.0, pause_comma_s=0.0,
+                 interjections=None, clip_cache=None):
         self.binary = os.path.expanduser(binary)
         self.model = model
         self.backend = backend
@@ -526,6 +559,9 @@ class ClauseSynthesizer:
         self.threads = threads
         self.q = queue.Queue()
         self.lock = threading.Lock()
+        # 送出と取消しの順序を決めるロック。cancel から戻った後に、取り消した音声は出ない。
+        # 送出先が draft_lock を取るので、draft_lock を持ったまま取らないこと。
+        self.delivery = threading.RLock()
         self.epoch = 0
         self.serial = 0
         self.stop = False
@@ -544,9 +580,19 @@ class ClauseSynthesizer:
         self.ack_startup_s = None
         self.pre_ack_phrases = list(pre_ack_phrases or ())    # 空なら起動時に合成しない
         self.pre_ack_wavs = []      # [(text, wav)]。END の猶予中に先に鳴らす相づち。
+        self.pause_sentence_s = pause_sentence_s    # 返答の文節の後に置く無音（0 で無効）
+        self.pause_comma_s = pause_comma_s
+        self.interjections = interjections          # 感嘆語の事前生成（None で無効）
+        self.clip_cache = clip_cache                # 事前生成のディスクキャッシュ（None で無効）
+        self.clip_queue = collections.deque()       # まだ用意していない (req_id, entry, 候補)
+        self.clip_stats = {'cached': 0, 'made': 0, 'failed': 0}
+        self.clip_started = None
+        self.clip_worker = None             # 感嘆語を作っている間だけ動く、別の worker
+        self.may_prepare = lambda: True     # 会話の合間だけ生成するための条件（main で設定）
+        self.clip_thread = threading.Thread(target=self._clip_loop, daemon=True)
         self.thread = threading.Thread(target=self._synth_loop, daemon=True)
 
-    def start(self):
+    def _launch(self):
         cmd = [self.binary, 'worker', self.model,
                '--seed', str(self.seed), '--steps', str(self.steps)]
         if self.backend == 'speech':
@@ -561,9 +607,10 @@ class ClauseSynthesizer:
             cmd += ['--threads', str(self.threads)]
         if self.codec_decoder:
             cmd += ['--codec-decoder', self.codec_decoder]
-        t0 = time.perf_counter()
         self.worker = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE)
+
+    def _wait_ready(self):
         line = self.worker.stdout.readline()
         if not line:
             err = self.worker.stderr.read().decode('utf-8', 'replace')[-800:]
@@ -572,6 +619,11 @@ class ClauseSynthesizer:
         if ready.get('type') != 'ready':
             raise RuntimeError('unexpected speech worker ready line: %r' % (ready,))
         self.sample_rate = int(ready.get('model', {}).get('sample_rate', 48000))
+
+    def start(self):
+        t0 = time.perf_counter()
+        self._launch()
+        self._wait_ready()
         self.startup_s = round(time.perf_counter() - t0, 3)
         # 相づちは待ち時間を稼ぐためのものなので、起動時に合成しておく（再生時は送るだけ）。
         t_ack = time.perf_counter()
@@ -584,7 +636,114 @@ class ClauseSynthesizer:
             if wav is not None:
                 self.pre_ack_wavs.append((text, wav))
         self.ack_startup_s = round(time.perf_counter() - t_ack, 3)
+        self._queue_interjections()
         self.thread.start()
+        if self.clip_queue:
+            self.clip_thread.start()
+
+    def _queue_interjections(self):
+        """感嘆語の用意を予約する。起動も返答の合成も待たせず、別のスレッドで進める。"""
+        if self.interjections is None:
+            return
+        self.clip_started = time.perf_counter()
+        self.clip_queue.extend(
+            ('bank_%d_%s' % (index, candidate), entry, candidate)
+            for index, entry in enumerate(self.interjections.entries) for candidate in entry.use)
+
+    def _clip_loop(self):
+        try:
+            self._load_cached_clips()
+            while self.clip_queue and not self.stop:
+                if self._clips_must_yield():
+                    time.sleep(0.05)
+                else:
+                    self._make_clips()
+        except Exception:  # noqa: BLE001  感嘆語が作れなくても、その場の合成で続ける
+            log.exception('interjection preparation stopped')
+            self.clip_queue.clear()
+            return
+        if not self.stop:
+            log.info('interjection bank ready: %d cached, %d made, %d failed in %.1fs',
+                     self.clip_stats['cached'], self.clip_stats['made'], self.clip_stats['failed'],
+                     time.perf_counter() - self.clip_started)
+
+    def _load_cached_clips(self):
+        for item in list(self.clip_queue) if self.clip_cache is not None else ():
+            _req_id, entry, candidate = item
+            wav = self.clip_cache.load(self._clip_key(entry, candidate), self.sample_rate)
+            if wav is not None:
+                self.clip_queue.remove(item)
+                self._add_clip(entry, candidate, wav, 'cached')
+
+    def _add_clip(self, entry, candidate, wav, source):
+        self.clip_stats[source] += 1
+        self.interjections.add(entry, candidate, wav)
+
+    def _clips_must_yield(self):
+        """会話が始まった（または終了する）ので、感嘆語を作ってはいけないか。"""
+        return self.stop or bool(self.jobs) or not self.may_prepare()
+
+    def _make_clips(self):
+        """残りの感嘆語を、返答とは別の worker で作る。会話が始まったら worker ごと止める。
+
+        worker は 1 件の合成を途中で打ち切れない。返答と同じ worker で作ると、返答が
+        その終わりを待つことになる。止めた分は clip_queue に残り、会話の合間に作り直す。
+        """
+        maker = ClauseSynthesizer(
+            self.binary, self.model, device=self.device, steps=self.steps,
+            reference=self.reference, seed=self.seed, threads=self.threads, backend=self.backend,
+            codec_decoder=self.codec_decoder, instructions=self.instructions,
+            tag_prefix=self.tag_prefix, wrap_tag=self.wrap_tag)
+        maker._launch()
+        try:
+            with self.lock:
+                self.clip_worker = maker.worker
+                if self._clips_must_yield():
+                    self._stop_clips()
+            try:
+                maker._wait_ready()
+            except (RuntimeError, ValueError):
+                if self.clip_worker is None:
+                    return      # 起動中に会話が始まって止めた
+                raise
+            while self.clip_queue:
+                req_id, entry, candidate = self.clip_queue[0]
+                wav = maker.synthesize_candidate(req_id, entry, candidate)
+                if wav is None and self.clip_worker is None:
+                    return
+                self.clip_queue.popleft()
+                if wav is None:
+                    self.clip_stats['failed'] += 1
+                    log.warning('interjection %s/%s was not prepared', entry.name, candidate)
+                    continue
+                if self.clip_cache is not None:
+                    self.clip_cache.save(self._clip_key(entry, candidate), wav)
+                self._add_clip(entry, candidate, wav, 'made')
+        finally:
+            with self.lock:
+                self._stop_clips()
+            maker.worker.kill()
+            maker.worker.wait()
+
+    def _stop_clips(self):
+        """感嘆語の worker をすぐ止める（self.lock の中で呼ぶ）。"""
+        worker, self.clip_worker = self.clip_worker, None
+        if worker is not None:
+            worker.kill()
+
+    def _clip_key(self, entry, candidate):
+        """音を決める設定のハッシュ。どれかが変わった候補だけ作り直しになる。"""
+        seed, tag = entry.spec(candidate, self.seed)
+        return self.clip_cache.key(
+            files=(self.binary, self.reference), backend=self.backend, model=self.model,
+            device=self.device, codec_decoder=self.codec_decoder, steps=self.steps, seed=seed,
+            instructions=self.instructions, text=self._tts_text(entry.text, tag))
+
+    def synthesize_candidate(self, req_id, entry, candidate):
+        """感嘆語の候補を 1 つ合成する（試聴用の書き出しと engine で同じ音になる）。"""
+        seed, tag = entry.spec(candidate, self.seed)
+        wav, _timing = self._synthesize(req_id, entry.text, self.epoch, seed=seed, tag=tag)
+        return wav
 
     def commit(self, spoken, tagged, *, speculative=False):
         """合成を予約する。spoken は読み上げる文（タグ除去済み）、tagged は身ぶりタグ付きの文。"""
@@ -596,11 +755,13 @@ class ClauseSynthesizer:
             self.serial += 1
             item = (self.serial, self.epoch, spoken, tagged, speculative, self.trace_job())
             self.jobs.add('c%d_%d' % item[:2])
+            self._stop_clips()      # 返答の合成と CPU を取り合わせない
         self.q.put(item)
         return item[0]
 
     def cancel(self):
-        with self.lock:
+        """全部取り消す。戻った後に、取り消した音声は送出されない。"""
+        with self.delivery, self.lock:
             self.epoch += 1
             self.jobs = set()
             active = self.active_id
@@ -618,11 +779,11 @@ class ClauseSynthesizer:
     def busy(self):
         """合成中・合成待ちの文節があるか。"""
         with self.lock:
-            return self.active_id is not None or not self.q.empty()
+            return bool(self.jobs)
 
     def cancel_jobs(self, serials):
         """指定した番号の合成だけを取り消す（ほかの文節は残す）。"""
-        with self.lock:
+        with self.delivery, self.lock:
             ids = {'c%d_%d' % (serial, self.epoch) for serial in serials}
             self.jobs -= ids
             active = self.active_id
@@ -644,6 +805,9 @@ class ClauseSynthesizer:
             try:
                 serial, epoch, spoken, tagged, speculative, trace_job = self.q.get(timeout=0.05)
             except queue.Empty:
+                with self.lock:
+                    if self._clips_must_yield():
+                        self._stop_clips()      # 話しかけられた。返答の合成より前に空けておく。
                 continue
             req_id = 'c%d_%d' % (serial, epoch)
             try:
@@ -652,20 +816,35 @@ class ClauseSynthesizer:
                         continue
                 if self.on_start is not None:
                     self.on_start(trace_job)
-                wav, timing = self._synthesize(req_id, spoken, epoch)
+                # 感嘆語も同じ列を通す（前の文節を追い越さず、取消しも同じに効く）。
+                clip = self.interjections.take(spoken) if self.interjections else None
+                if clip is not None:
+                    wav, timing = clip[2], dict(ttfa_ms=0.0, synth_ms=0.0)
+                    log.info('interjection %r from bank (%s/%s)', spoken[:40], *clip[:2])
+                else:
+                    wav, timing = self._synthesize(req_id, spoken, epoch)
                 with self.lock:
                     if req_id not in self.jobs:
                         continue        # 合成中に取り消された。できていても配らない。
                 if wav is None:
                     log.warning('synthesis failed: %r (%s)', spoken[:40], self.errors[-1:] or '')
                     continue
+                pause = max(0.0, pause_after(spoken, self.pause_sentence_s, self.pause_comma_s))
+                wav = pad_wav(wav, pause)
+                timing['audio_s'] = round(_wav_seconds(wav), 2)
                 self.timings.append(timing)
                 log.info('synthesized %r audio=%ss ttfa=%sms', spoken[:40], timing['audio_s'],
                          timing['ttfa_ms'])
-                self._emit({'type': 'clause', 'seq': serial, 'text': tagged,
-                            'spoken': spoken, 'speculative': speculative,
-                            'trace_job': trace_job,
-                            'wav': base64.b64encode(wav).decode('ascii'), **timing})
+                # pause_s は末尾に足した無音。再生側は、声の終わりを再生の終わりとして扱う。
+                message = {'type': 'clause', 'seq': serial, 'text': tagged,
+                           'spoken': spoken, 'speculative': speculative,
+                           'trace_job': trace_job, 'pause_s': pause,
+                           'wav': base64.b64encode(wav).decode('ascii'), **timing}
+                with self.delivery:
+                    with self.lock:
+                        if req_id not in self.jobs:
+                            continue    # 送る直前に取り消された
+                    self._emit(message)
             except Exception:  # noqa: BLE001  1 文節の失敗で常駐を止めない
                 log.exception('synthesis loop failed')
             finally:
@@ -673,15 +852,20 @@ class ClauseSynthesizer:
                     self.jobs.discard(req_id)
                 self.q.task_done()
 
-    def _tts_text(self, text):
-        """worker へ渡す合成用テキスト。表示・履歴の文は変えない。"""
+    def _tts_text(self, text, tag=None):
+        """worker へ渡す合成用テキスト。表示・履歴の文は変えない。
+
+        tag を渡すと、普段の演技タグと囲みタグの代わりにそれだけを付ける。
+        """
+        if tag:
+            return tag + ' ' + text
         if self.wrap_tag:
             text = '<%s>%s</%s>' % (self.wrap_tag, text, self.wrap_tag)
         if self.tag_prefix:
             text = self.tag_prefix + ' ' + text
         return text
 
-    def _synthesize(self, req_id, text, epoch):
+    def _synthesize(self, req_id, text, epoch, seed=None, tag=None):
         t0 = time.perf_counter()
         ttfa = None
         parts = []
@@ -691,8 +875,8 @@ class ClauseSynthesizer:
                 return None, None
             self.active_id = req_id
             # cancel と同じロックの中で送る（cancel が先なら epoch 不一致で送らない）。
-            request = {'type': 'synthesize', 'id': req_id, 'text': self._tts_text(text),
-                       'seed': self.seed, 'steps': self.steps}
+            request = {'type': 'synthesize', 'id': req_id, 'text': self._tts_text(text, tag),
+                       'seed': self.seed if seed is None else seed, 'steps': self.steps}
             if self.instructions:
                 request['instructions'] = self.instructions
             self._send(request)
@@ -742,6 +926,8 @@ class ClauseSynthesizer:
 
     def close(self):
         self.stop = True
+        with self.lock:
+            self._stop_clips()
         self.thread.join(timeout=2)
         proc = self.worker
         if proc is not None:
@@ -1288,6 +1474,7 @@ class DuplexEngine:
         self.partial_draft_after_s = partial_draft_after_s
         self.mode = 'idle'          # idle / user / model
         self.playing = False
+        self.playing_pause = False  # 再生中のうち、声が出ていない間
         self.playback_pending = False
         self.generation_done = False
         self.chunk = 0
@@ -1331,6 +1518,7 @@ class DuplexEngine:
         self.pre_ack_seq = 0
         self.turn_start_chunk = 0
         self.spec_wavs = {}
+        self.spec_pauses = {}       # spec_wavs の各 WAV の末尾に足した無音の秒数
         self.direct_seq = 0
         self.kept_clauses = 0
         self.dropped_clauses = 0
@@ -1351,6 +1539,8 @@ class DuplexEngine:
     # ---- 状態 ----
 
     def reset(self):
+        # 送出待ちの音声を先に取り消す。合成済みでも、この後に古い会話の音声は送らない。
+        self.synth.cancel()
         # 未確定の吹き出しは、遅れて届く文字起こしで復活させない（画面もクリアされる）。
         for cell in self.open_chats:
             cell['done'] = True
@@ -1359,6 +1549,7 @@ class DuplexEngine:
         self.correction_chat = None
         self.mode = 'idle'
         self.playing = False
+        self.playing_pause = False
         self.playback_pending = False
         self.generation_done = False
         self.chunk = 0
@@ -1388,6 +1579,7 @@ class DuplexEngine:
         self.ack_kept = 0
         self.ack_trail = ''
         self.spec_wavs = {}
+        self.spec_pauses = {}
         self.next_token_at = None
         self._clear_turn_draft()
         self.idle_after_reply = False
@@ -1399,10 +1591,12 @@ class DuplexEngine:
             # 画面もクリアされるので、未返却の途中経過は捨てる（次のターンへ持ち越さない）。
             self.asr_stream.drop_turns()
 
-    def set_playing(self, playing):
+    def set_playing(self, playing, pause=False):
+        """再生状態。pause は、文節が残っているが声は出ていない間（足した無音、次の文節の準備中）。"""
         playing = bool(playing)
         was_playing = self.playing
         self.playing = playing
+        self.playing_pause = playing and bool(pause)
         if playing:
             # 生成完了より再生開始が遅れても、ここまで generation_done を保持する。
             self.playback_pending = False
@@ -1440,7 +1634,7 @@ class DuplexEngine:
         """マイクの PCM（16kHz mono Int16LE）を 320ms chunk と 480ms tick に流す。"""
         if not pcm:
             return
-        if self.mic_gate and self.playing:
+        if self.mic_gate and self.playing and not self.playing_pause:
             # 回り込み対策の逃げ道（既定 off）。切っている間は ATD に届けない。
             self.echo_dropped += len(pcm)
             return
@@ -1462,8 +1656,8 @@ class DuplexEngine:
         if not text or len(text) > 4000:
             return False
         if self.playing or self.mode != 'idle' or self._reply_remains():
+            self.synth.cancel()     # 通知より先。取り消す音声が通知の後ろへ回らない。
             self.send({'type': 'interrupt', 'reason': 'text_input'})
-            self.synth.cancel()
         # 話しかけの途中でテキストへ切り替えたときも、待っている吹き出しは閉じる
         # （そのまま残すと「聞き取り中」が消えない）。
         self._fail_open_chats()
@@ -1499,8 +1693,8 @@ class DuplexEngine:
             # 返答は出し終えたが、音声が鳴っている／再生待ちの間の発話。
             # 短い返答では playing=True より生成完了が先になるため、両方を同じ割り込みとして扱う。
             if self.playing or self.playback_pending:
-                self.send({'type': 'interrupt', 'reason': 'barge_in'})
                 self.synth.cancel()
+                self.send({'type': 'interrupt', 'reason': 'barge_in'})
             self.playback_pending = False
             self.generation_done = False
             self._start_user_turn()
@@ -1508,8 +1702,8 @@ class DuplexEngine:
         elif self.mode == 'idle' and event in (TAKEN, RESUMED, END, EAGER):
             if self._reply_remains():
                 # 返答の文節がまだ残っている。割り込みとして止めてから次のターンへ移る。
-                self.send({'type': 'interrupt', 'reason': 'barge_in'})
                 self.synth.cancel()
+                self.send({'type': 'interrupt', 'reason': 'barge_in'})
             self._start_user_turn()
             mode = 'user'
         else:
@@ -1680,6 +1874,7 @@ class DuplexEngine:
             self.take_draft_audio(message)      # 捨てた下書きの WAV は、ここで消える
         elif speculative:
             self.spec_wavs[message.get('text', '')] = base64.b64decode(message['wav'])
+            self.spec_pauses[message.get('text', '')] = message.get('pause_s', 0.0)
         else:
             self.trace.mark('tts_done', job=trace_job)
             deliver(message)
@@ -1865,8 +2060,8 @@ class DuplexEngine:
         if ack is not None:
             message['ack'] = {'text': ack[0], 'wav': base64.b64encode(ack[1]).decode('ascii')}
             self.ack_text = ack[0]
-        self.send(message)
         self.synth.cancel()
+        self.send(message)
         self._clear_turn_draft()
         self.trace.start('correction')
         self.playback_pending = False
@@ -2103,6 +2298,7 @@ class DuplexEngine:
             self.direct_seq += 1
             self.send({'type': 'clause', 'seq': self.direct_seq, 'text': clause['text'],
                        'spoken': clause['spoken'], 'kept': True,
+                       'pause_s': self.spec_pauses.pop(clause['text'], 0.0),
                        'wav': base64.b64encode(wav).decode('ascii')})
         else:
             self.synth.commit(clause['spoken'], clause['text'])
@@ -3053,10 +3249,13 @@ class GemmaSession:
         self.response_ids.append(token)
         text = self.tok.decode([token], skip_special_tokens=True)
         self.emitted += text
+        held = self.clause_buf.strip()
         self.clause_buf += text
-        clauses, rest = split_clauses(self.clause_buf)
+        clauses, rest = split_clauses(self.clause_buf, hold=getattr(self, 'hold_clause', None))
         for clause in clauses:
-            self._emit(clause, self.response_ids[self.clause_token_start:])
+            # 続きの記号を待っていた文節なら、いまの token は次の文節のもの。
+            end = len(self.response_ids) - (clause == held)
+            self._emit(clause, self.response_ids[self.clause_token_start:end])
         self.clause_buf = rest
         return True
 
@@ -3077,7 +3276,7 @@ class GemmaSession:
             item = {'text': clause, 'spoken': strip_tags(clause, self.gestures),
                     'ids': list(ids)}
             self.spec_clauses.append(item)
-            self.clause_token_start = len(self.response_ids)
+            self.clause_token_start += len(ids)
             if self.on_spec_clause is not None:
                 self.on_spec_clause(item)
             return
@@ -3311,7 +3510,7 @@ class EngineServer:
                 log.info('mic received frames=%d bytes=%d', self.mic_frames, self.mic_bytes)
             self.engine.feed_mic(pcm)
         elif kind == 'playing':
-            self.engine.set_playing(bool(message.get('playing')))
+            self.engine.set_playing(bool(message.get('playing')), pause=bool(message.get('pause')))
         elif kind == 'text':
             self.engine.submit_text(message.get('text', ''))
         elif kind == 'session':
@@ -3321,7 +3520,11 @@ class EngineServer:
             self.engine.reset()
             self.send({'type': 'session_ok'})
         elif kind == 'reset':
-            self.engine.reset()
+            try:
+                self.engine.reset()
+            finally:
+                # 送信は 1 本の列なので、これより後に古い会話のものは届かない。
+                self.send({'type': 'reset_ok'})
         elif kind == 'stats':
             self.send({'type': 'stats', **self.engine.stats()})
         else:
@@ -3420,6 +3623,13 @@ def main():
     pre_ack_enabled = bool(config.get('pre_ack_enabled', False))
     pre_ack_phrases = (config.get('pre_ack_phrases') or DEFAULT_PRE_ACK_PHRASES) \
         if pre_ack_enabled else ()
+    interjections = None
+    bank_path = resolve(config.get('interjection_bank'))
+    if bank_path:
+        try:
+            interjections = InterjectionBank.load(bank_path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log.warning('感嘆語の表を読めません（その場の合成で続けます）: %s', exc)
     synth = ClauseSynthesizer(
         tts_binary,
         config.get('speech_model', 'irodori-tts:q8_0'),
@@ -3430,6 +3640,10 @@ def main():
         threads=int(config.get('speech_threads', 14)),
         ack_phrases=config.get('ack_phrases'), backend=tts_backend,
         pre_ack_phrases=pre_ack_phrases,
+        pause_sentence_s=float(config.get('pause_sentence_s', 0.35)),
+        pause_comma_s=float(config.get('pause_comma_s', 0.15)),
+        interjections=interjections,
+        clip_cache=ClipCache(root / '.runtime' / 'interjection-cache') if interjections else None,
         codec_decoder=config.get('speech_codec_decoder'),
         instructions=config.get('speech_instructions'),
         tag_prefix=config.get('speech_tag_prefix'),
@@ -3528,6 +3742,9 @@ def main():
     synth.on_message = lambda message: engine.on_synth_message(message, server.send)
     synth.on_start = lambda job: engine.trace.mark('tts_start', job=job)
     synth.trace_job = lambda: engine.trace.job
+    synth.may_prepare = lambda: engine.mode == 'idle' and not engine.playing
+    if interjections is not None:
+        session.hold_clause = lambda clause: interjections.has_word(strip_tags(clause, ()))
     synth.start()
     log.info('speech worker ready in %.1fs (ack %d phrases in %.1fs)',
              synth.startup_s, len(synth.ack_wavs), synth.ack_startup_s or 0.0)
@@ -3539,6 +3756,7 @@ def main():
     hello = lambda: {'type': 'ready', 'speech_startup_s': synth.startup_s,
                      'ack_phrases': len(synth.ack_wavs),
                      'backend': 'magnitude' if llm == 'magnitude' else 'transformers',
+                     'reset_ack': True,
                      'asr_stream': asr_streaming,
                      'asr_alive': getattr(transcriber, 'alive', None),
                      'tts_backend': synth.backend,

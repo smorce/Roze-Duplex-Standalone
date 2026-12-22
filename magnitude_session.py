@@ -151,6 +151,7 @@ class MagnitudeSession:
         self.round_tokens = max(1, int(round_tokens))
         self.on_clause = on_clause
         self.on_spec_clause = on_spec_clause
+        self.hold_clause = None     # 続きの記号を待つ文節の判定（感嘆語だけの文節）
         self.history_turns = int(history_turns)
         self.transcriber = transcriber
         self.summary_max_chars = int(summary_max_chars)
@@ -721,7 +722,7 @@ class MagnitudeSession:
         with self._state:
             self.emitted += text
             self.clause_buf += text
-            clauses, rest = _shared().split_clauses(self.clause_buf)
+            clauses, rest = _shared().split_clauses(self.clause_buf, hold=self.hold_clause)
             self.clause_buf = rest
         self._generated += 1
         for clause in clauses:

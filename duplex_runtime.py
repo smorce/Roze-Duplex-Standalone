@@ -55,6 +55,8 @@ class DuplexRuntime:
         self._writer = None
         self._out = None
         self._playing = False
+        self._pause = False
+        self._resets = 0        # engine の受領待ちの reset の数
         self._task = None
         self._stopping = False
 
@@ -98,6 +100,7 @@ class DuplexRuntime:
             self.connected = True
             self.error = None
             self.session_sent = False
+            self._resets = 0
             log.info('duplex engine connected (%s:%s)', self.host, self.port)
             writer_task = asyncio.create_task(self._write_loop(writer))
             session_task = asyncio.create_task(self._session_watchdog(writer))
@@ -164,7 +167,12 @@ class DuplexRuntime:
 
     def _handle(self, message):
         kind = message.get('type')
-        if kind == 'ready':
+        if kind == 'reset_ok':
+            self._resets = max(0, self._resets - 1)
+        elif self._resets and kind in ('clause', 'interrupt', 'chat'):
+            # engine がリセットする前に送った、クリア済みの会話のもの。
+            log.info('duplex %s from before the reset dropped', kind)
+        elif kind == 'ready':
             self.ready = {k: v for k, v in message.items() if k != 'type'}
             self.error = None
             self._send_session()
@@ -212,7 +220,8 @@ class DuplexRuntime:
             log.info('duplex session queued (attempt %d)', self.session_attempts)
         # 新しい engine は再生状態を false から始める。再生中に再接続した場合だけ送り直す。
         if self._playing:
-            self._out.put_nowait({'type': 'playing', 'playing': True})
+            self._out.put_nowait({'type': 'playing', 'playing': True,
+                                  **({'pause': True} if self._pause else {})})
 
     def _put(self, message):
         if not self.connected or self._out is None:
@@ -266,16 +275,19 @@ class DuplexRuntime:
             return False
         return self._put({'type': 'text', 'text': text})
 
-    def set_playing(self, playing):
-        playing = bool(playing)
-        if playing == self._playing:
+    def set_playing(self, playing, pause=False):
+        """pause は、文節が残っているが声は出ていない間（足した無音、次の文節の準備中）。"""
+        playing, pause = bool(playing), bool(playing and pause)
+        if (playing, pause) == (self._playing, self._pause):
             return
-        self._playing = playing
-        self._put({'type': 'playing', 'playing': playing})
+        self._playing, self._pause = playing, pause
+        self._put({'type': 'playing', 'playing': playing, **({'pause': True} if pause else {})})
 
     def reset(self):
-        """会話とブラウザ再生をクリアする。"""
-        self._put({'type': 'reset'})
+        """会話をクリアする。engine が reset_ok を返すまでに届く音声などは捨てる。"""
+        # 応答しない古い engine を待つと、音声を捨て続けてしまう。
+        if self._put({'type': 'reset'}) and (self.ready or {}).get('reset_ack'):
+            self._resets += 1
 
     def status(self):
         return {

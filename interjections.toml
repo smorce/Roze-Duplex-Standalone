@@ -1,0 +1,107 @@
+# 感嘆語だけの文節で使う、事前生成音声の表。use の候補を engine が裏で合成し、キャッシュに残す
+# （.runtime/interjection-cache。声の設定や下の text / tag を変えた候補だけ作り直す）。
+#
+# 選び方: tools/interjection_candidates.py で候補を書き出して聞き、use に採用する id だけを残す。
+#   n1〜n3 = 普段の返答と同じ話し方 / t1〜t3 = 下の tag を付けた話し方（番号ごとに seed が違う）
+#   n4 や t4 以降も指定できる。use = [] にした語は、従来どおりその場で合成する。
+# words: この語だけの文節に使う（前後の記号は無視）
+# kinds: 使う語尾。question = 末尾に「？」がある / exclaim = 「！」があり「？」は無い / plain = どちらも無い
+#        疑問形は意味が変わるので別の項目にする。どの項目にも合わない語尾は、その場で合成する。
+#
+# いまの use は試聴前の仮の値（n1〜n3）。
+
+[[entry]]
+name = "ふふっ"
+words = ["ふふっ", "ふふ", "ふふふ", "ふふふっ", "うふふ", "うふふっ"]
+kinds = ["plain", "exclaim"]
+text = "ふふっ。"
+tag = "[soft breathy giggle]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "えっ"
+words = ["えっ", "えぇっ", "ええっ"]
+kinds = ["question"]
+text = "えっ!?"
+tag = "[surprised gasp]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "あっ"
+words = ["あっ"]
+kinds = ["plain", "exclaim"]
+text = "あっ!"
+tag = "[surprised, sudden realization]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "はぁ"
+words = ["はぁ", "はあ", "はぁー", "はぁっ"]
+kinds = ["plain"]
+text = "はぁ…。"
+tag = "[tired sigh]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "はぁ？"
+words = ["はぁ", "はあ", "はぁっ"]
+kinds = ["question"]
+text = "はぁ!?"
+tag = "[annoyed, disbelief]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "ん？"
+words = ["ん", "んっ", "んん"]
+kinds = ["question"]
+text = "ん？"
+tag = "[curious, questioning hum]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "うん"
+words = ["うん", "うんっ"]
+kinds = ["plain"]
+text = "うん。"
+tag = "[soft, agreeing]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "へぇ"
+words = ["へぇ", "へえ", "へー", "へぇー", "へぇっ"]
+kinds = ["plain", "exclaim"]
+text = "へぇ。"
+tag = "[impressed, curious]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "ふんっ"
+words = ["ふん", "ふんっ"]
+kinds = ["plain", "exclaim"]
+text = "ふんっ!"
+tag = "[huffy, pouting snort]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "わっ"
+words = ["わっ", "わぁ", "わあ", "わぁっ", "わーっ"]
+kinds = ["plain", "exclaim"]
+text = "わっ!"
+tag = "[startled gasp]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "えっ！"
+words = ["えっ", "えぇっ", "ええっ"]
+kinds = ["plain", "exclaim"]
+text = "えっ!"
+tag = "[surprised gasp]"
+use = ["n1", "n2", "n3"]
+
+[[entry]]
+name = "へぇ？"
+words = ["へぇ", "へえ", "へー", "へぇー", "へぇっ"]
+kinds = ["question"]
+text = "へぇ？"
+tag = "[curious, questioning]"
+use = ["n1", "n2", "n3"]

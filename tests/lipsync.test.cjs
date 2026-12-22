@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('fs');
 const path=require('path');
-const {vowelOf,mouthShapes,smoothShapes,shapeAt,SHAPE_RATE}=require('../web/lipsync-core.js');
+const {vowelOf,mouthShapes,smoothShapes,shapeAt,mouthTrack,SHAPE_RATE}=require('../web/lipsync-core.js');
 
 // 16bit PCM の WAV をチャンネルごとの Float32Array にする。
 function readWav(file){
@@ -105,4 +105,15 @@ test('再生位置から口の形を引く。範囲外と負の位置は閉じ�
  assert.equal(shapeAt(shapes,1/SHAPE_RATE+.001),'i');
  assert.equal(shapeAt(shapes,-.1),'closed');
  assert.equal(shapeAt(shapes,1),'closed');
+});
+
+test('文節の末尾に足した無音の間は口を閉じる',()=>{
+ const {channels,rate}=fixture('a');
+ const voice=channels[0],padded=new Float32Array(voice.length+Math.round(rate*0.35));
+ padded.set(voice);
+ const {shapes}=mouthTrack([padded],rate);
+ assert.ok(shapes.some(shape=>shape!=='closed'));
+ const first=Math.ceil(voice.length/rate*SHAPE_RATE)+1;
+ assert.ok(shapes.length-first>=5);
+ assert.ok(shapes.slice(first).every(shape=>shape==='closed'),shapes.slice(first).join());
 });

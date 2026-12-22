@@ -8,6 +8,8 @@ import io
 import json
 import wave
 
+import pytest
+
 import duplex_runtime
 
 
@@ -336,3 +338,57 @@ def test_reconnect_resends_the_playing_state():
         runtime._send_session()
         assert runtime._out.get_nowait() == {'type': 'playing', 'playing': True}
     run(main())
+
+
+def test_pause_flag_is_sent_only_while_playing():
+    runtime = duplex_runtime.DuplexRuntime({}, lambda clause: None, lambda message: None)
+    sent = []
+    runtime._put = sent.append
+    runtime.set_playing(True)
+    runtime.set_playing(True, pause=True)
+    runtime.set_playing(True)
+    runtime.set_playing(False, pause=True)
+    assert sent == [{'type': 'playing', 'playing': True},
+                    {'type': 'playing', 'playing': True, 'pause': True},
+                    {'type': 'playing', 'playing': True}, {'type': 'playing', 'playing': False}]
+
+
+def test_messages_sent_before_the_engine_reset_are_dropped():
+    """クリアの後、engine が受け取るまでに届いた前の会話のものは使わない。"""
+    async def main():
+        got = []
+        runtime = duplex_runtime.DuplexRuntime(
+            {}, lambda clause: got.append('clause'), lambda message: got.append('interrupt'))
+        runtime.connected, runtime._out = True, asyncio.Queue()
+        clause = {'type': 'clause', 'text': 'はい。', 'spoken': 'はい。', 'wav': ''}
+        runtime._handle({'type': 'ready', 'reset_ack': True})
+        runtime.reset()
+        runtime.reset()                             # 続けて 2 回押した
+        runtime._handle(dict(clause))
+        runtime._handle({'type': 'reset_ok'})
+        runtime._handle({'type': 'interrupt', 'reason': 'barge_in'})
+        assert got == []
+        runtime._handle({'type': 'reset_ok'})
+        runtime._handle(dict(clause))
+        assert got == ['clause']
+
+        runtime._handle({'type': 'ready'})          # 受領を返さない engine では待たない
+        runtime.reset()
+        runtime._handle(dict(clause))
+        assert got == ['clause', 'clause']
+    run(main())
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_engine_acknowledges_a_reset_after_everything_it_sent_before(fails):
+    import duplex_engine as OP
+    engine = type('Engine', (), {'bursting': False, 'reset': lambda self: 1 // (not fails)})()
+    server = object.__new__(OP.EngineServer)
+    server.engine, sent = engine, [{'type': 'clause'}]
+    server.send = sent.append
+    if fails:
+        with pytest.raises(ZeroDivisionError):
+            server._dispatch({'type': 'reset'})
+    else:
+        server._dispatch({'type': 'reset'})
+    assert [m['type'] for m in sent] == ['clause', 'reset_ok']

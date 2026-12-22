@@ -65,6 +65,8 @@ class StandaloneHub:
         self.ready = False
         self.pending = deque()
         self.audio = {}
+        self.pauses = {}            # ident → 末尾に足した無音の秒数（無音があるものだけ）
+        self.voice = 'waiting'      # いまの文節の声: waiting（準備中）/ sounding / over（足した無音）
         self.current = None
         self.current_generation = 0
         self.generation = 0
@@ -162,15 +164,41 @@ class StandaloneHub:
         ident = uuid4().hex
         generation = self.generation
         self.audio[ident] = wav
+        if clause.get('pause_s'):
+            self.pauses[ident] = clause['pause_s']
         self.pending.append(ident)
+        self._update_playing()
         await self.set_speech_status(ident, 'waiting', generation, text=text)
         await self.dispatch()
+
+    def _update_playing(self):
+        """engine へ伝える再生状態を、声が鳴っているかと、残りの文節があるかだけで決める。
+
+        足した無音の間も、次の文節の準備中も、声が鳴っていない点は同じ（pause）。
+        画面への通知や音声の準備を待たず、状態が変わったその場で呼ぶ。
+        """
+        remains = bool(self.pending) or (self.current is not None and self.voice == 'waiting')
+        if self.voice == 'sounding':
+            self.runtime.set_playing(True)
+        elif remains and self.player is not None and self.ready:
+            self.runtime.set_playing(True, pause=True)
+        else:
+            self.runtime.set_playing(False)
+
+    def _voice_over(self):
+        """いまの文節の声が終わった。残りがあっても、engine には文節の区切りとして一度 False を送る。"""
+        if self.voice != 'over':
+            self.voice = 'over'
+            self.runtime.set_playing(False)
+        self._update_playing()
 
     async def clear_playback(self, *, reset_chat):
         self.generation += 1
         generation = self.generation
         self.pending.clear()
         self.audio.clear()
+        self.pauses.clear()
+        self.voice = 'waiting'
         self.speech_states.clear()
         self.current = None
         self.current_generation = generation
@@ -189,14 +217,19 @@ class StandaloneHub:
         return generation
 
     async def interrupt(self, ack=None):
-        await self.clear_playback(reset_chat=False)
+        generation = await self.clear_playback(reset_chat=False)
+        if generation != self.generation:
+            return      # 通知の間に「クリア」された。この相づちも古い世代のもの。
         if ack and ack.get('text') and ack.get('wav_bytes'):
             await self.enqueue({'spoken': ack['text'], 'wav_bytes': ack['wav_bytes']})
         log.info('Standalone interrupt: generation %d', self.generation)
 
     async def user_clear(self):
-        await self.clear_playback(reset_chat=True)
+        # 先に engine へ伝える。ここから受領の応答までに届くものは、runtime が捨てる。
         self.runtime.reset()
+        while not self.events.empty():
+            self.events.get_nowait()    # 受信済みで、まだ処理していない古い世代のもの
+        await self.clear_playback(reset_chat=True)
 
     async def dispatch(self):
         if self.player is None or not self.ready or self.current is not None or not self.pending:
@@ -206,37 +239,42 @@ class StandaloneHub:
         player = self.player
         self.current = ident
         self.current_generation = generation
+        self.voice = 'waiting'
+        self._update_playing()
         try:
             await player.send_json({
                 'type': 'utterance',
                 'id': ident,
                 'generation': generation,
                 'url': '/api/audio/' + ident,
+                'pause_s': self.pauses.get(ident, 0.0),
             })
         except (OSError, RuntimeError, WebSocketDisconnect):
             if self.current == ident:
                 self.current = None
                 self.pending.appendleft(ident)
             self.ready = False
-            self.runtime.set_playing(False)
+            self._update_playing()
             return
-        # 準備中も再生所有権を持つ。ATD に自分の声を聞いている最中だと伝える。
-        self.runtime.set_playing(True)
         await self.set_speech_status(ident, 'preparing_playback', generation)
 
-    async def player_event(self, ws, event):
-        if event.get('type') == 'ping':
-            await ws.send_json({'type': 'pong'})
-            return
+    def apply_player_event(self, ws, event):
+        """再生状態だけを、受信したその場で更新する。残りの処理（通知と次の文節）を返す。"""
+        kind = event.get('type')
+        if kind == 'ping':
+            return lambda: ws.send_json({'type': 'pong'})
         if ws is not self.player:
-            return
-        if event.get('type') == 'ready':
+            return None
+        if kind == 'ready':
             self.ready = bool(event.get('ready'))
-            await self.dispatch()
-            return
-        ident = self.current
-        if ident is None or event.get('id') != ident or event.get('generation') != self.generation:
-            return
+            self._update_playing()
+            return self.dispatch
+        ident, generation = self.current, self.generation
+        if ident is None or event.get('id') != ident or event.get('generation') != generation:
+            return None
+        if kind == 'voice_ended':
+            self._voice_over()
+            return None
         phases = {
             'started': 'playing',
             'audio_ended': 'finishing',
@@ -244,16 +282,53 @@ class StandaloneHub:
             'failed': 'failed',
             'cancelled': 'cancelled',
         }
-        kind = event.get('type')
-        if kind in phases:
-            details = {'message': event.get('message') or 'Speech playback failed'} if kind == 'failed' else {}
-            await self.set_speech_status(ident, phases[kind], self.generation, **details)
-        if kind in ('ended', 'failed', 'cancelled'):
+        if kind not in phases:
+            return None
+        finished = kind in ('ended', 'failed', 'cancelled')
+        if kind == 'started':
+            self.voice = 'sounding'
+            self._update_playing()
+        elif finished:
             self.audio.pop(ident, None)
-            self.speech_states.pop(ident, None)
+            self.pauses.pop(ident, None)
             self.current = None
-            self.runtime.set_playing(False)
-            await self.dispatch()
+            self._voice_over()
+
+        async def follow_up():
+            details = {'message': event.get('message') or 'Speech playback failed'} if kind == 'failed' else {}
+            await self.set_speech_status(ident, phases[kind], generation, **details)
+            if finished:
+                self.speech_states.pop(ident, None)
+                await self.dispatch()
+        return follow_up
+
+    async def player_event(self, ws, event):
+        follow_up = self.apply_player_event(ws, event)
+        if follow_up is not None:
+            await follow_up()
+
+    async def listen(self, ws):
+        """ブラウザの通知を読み続ける。画面への送信が詰まっても、再生状態の更新は遅らせない。"""
+        follow_ups = asyncio.Queue()
+
+        async def run():
+            while True:
+                follow_up = await follow_ups.get()
+                try:
+                    await follow_up()
+                except (OSError, RuntimeError, WebSocketDisconnect):
+                    pass    # 切断は受信側で分かる
+                except Exception:  # noqa: BLE001  通知 1 件の失敗で再生を止めない
+                    log.exception('Standalone player event failed')
+
+        task = asyncio.create_task(run())
+        try:
+            while True:
+                follow_up = self.apply_player_event(ws, await ws.receive_json())
+                if follow_up is not None:
+                    follow_ups.put_nowait(follow_up)
+        finally:
+            task.cancel()
 
     async def connect(self, ws):
         await ws.accept()
@@ -285,7 +360,9 @@ class StandaloneHub:
             ident = self.current
             self.current = None
             self.audio.pop(ident, None)
+            self.pauses.pop(ident, None)
             self.speech_states.pop(ident, None)
+        self.voice = 'waiting'
         self.runtime.set_playing(False)
         # 別のページが開いていれば、次の ready から再生権を引き継ぐ。
         if self.clients:
@@ -375,8 +452,7 @@ def create_app(config_path=None):
         hub = ws.app.state.hub
         await hub.connect(ws)
         try:
-            while True:
-                await hub.player_event(ws, await ws.receive_json())
+            await hub.listen(ws)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:

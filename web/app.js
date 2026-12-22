@@ -265,7 +265,7 @@
     state.current = null;
     state.playing = false;
     if (ticket.animation) cancelAnimationFrame(ticket.animation);
-    if (ticket.source) ticket.source.onended = null;
+    if (ticket.playback) ticket.playback.stop();
     mouthImage.hidden = true;
     idleImage.hidden = false;
     setMouth('closed');
@@ -285,11 +285,7 @@
     state.current = null;
     state.playing = false;
     if (ticket.animation) cancelAnimationFrame(ticket.animation);
-    if (ticket.source) {
-      ticket.source.onended = null;
-      try { ticket.source.stop(); } catch (error) { /* not started */ }
-      ticket.source.disconnect();
-    }
+    if (ticket.playback) ticket.playback.stop();
     mouthImage.hidden = true;
     idleImage.hidden = false;
     setMouth('closed');
@@ -298,7 +294,7 @@
 
   async function play(message) {
     if (state.current) return;
-    const ticket = { id: message.id, generation: message.generation, source: null, animation: null };
+    const ticket = { id: message.id, generation: message.generation, playback: null, animation: null };
     state.current = ticket;
     try {
       const context = await ensureAudioContext();
@@ -313,12 +309,11 @@
       ticket.sampleRate = buffer.sampleRate;
       ticket.duration = buffer.duration;
       ticket.shapes = track.shapes;
-      ticket.source = context.createBufferSource();
-      ticket.source.buffer = buffer;
-      ticket.source.connect(context.destination);
-      ticket.source.onended = () => finish(ticket, 'ended');
-      ticket.startedAt = context.currentTime;
-      ticket.source.start();
+      ticket.playback = RozePlayback.playClause(context, buffer, message.pause_s || 0, {
+        onVoiceEnded: () => send({ type: 'voice_ended', id: ticket.id, generation: ticket.generation }),
+        onEnded: () => finish(ticket, 'ended'),
+      });
+      ticket.startedAt = ticket.playback.startedAt;
       state.playing = true;
       mouthImage.hidden = false;
       idleImage.hidden = true;

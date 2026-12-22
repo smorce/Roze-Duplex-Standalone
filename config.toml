@@ -87,6 +87,11 @@ speech_wrap_tag = "forceful"
 # 公開リポジトリに同梱。ファイルが無い環境では参照なしで起動する。
 # 作り直し: irodori-cpu voice --model irodori-tts-v5-mf assets/reference.wav assets/reference.voice.gguf
 speech_reference = "assets/reference.voice.gguf"
+# 文節の後に置く無音（秒）。文末（。！？!?）と読点（、）で分ける。0 で無効。
+pause_sentence_s = 0.35
+pause_comma_s = 0.15
+# 感嘆語だけの文節（ふふっ / えっ など）で使う事前生成音声の表。空文字で無効。
+interjection_bank = "interjections.toml"
 mic_gate_while_playing = false
 
 persona = """
