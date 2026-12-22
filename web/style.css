@@ -60,6 +60,8 @@ button { cursor: pointer; }
   left: 0.5%;
   top: 0;
   width: 98.7%;
+  -webkit-mask-image: linear-gradient(to bottom, black 80%, transparent 99%);
+  mask-image: linear-gradient(to bottom, black 80%, transparent 99%);
   user-select: none;
   -webkit-user-drag: none;
 }
