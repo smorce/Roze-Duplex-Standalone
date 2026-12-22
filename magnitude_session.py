@@ -209,6 +209,8 @@ class MagnitudeSession:
 
     def _build(self, current_user=None):
         """プロンプト文字列と、`<|audio|>` 1 個ぶんの行ファイル列を返す。"""
+        if current_user is None and self._text_user:
+            current_user = self._text_user
         text = self.tok.apply_chat_template(
             self._messages(current_user), add_generation_prompt=True, tokenize=False)
         with self._state:

@@ -104,6 +104,15 @@ def test_draft_follows_the_model_header_and_the_queue(tmp_path):
     assert audio == []
 
 
+def test_text_turn_text_reaches_the_prompt(tmp_path):
+    session = build(tmp_path, max_tokens=16)
+    session.start_text_turn('あなたの趣味は？')
+    prompt, audio = session._build()
+    assert 'あなたの趣味は？' in prompt
+    assert '<|audio|>' not in prompt
+    assert audio == []
+
+
 def test_generate_round_emits_clauses_and_stops(tmp_path):
     session = build(tmp_path, max_tokens=16, round_tokens=4)
     clauses = []
