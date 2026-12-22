@@ -31,6 +31,7 @@ button { cursor: pointer; }
 }
 
 .portrait {
+  container-type: size;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -40,6 +41,16 @@ button { cursor: pointer; }
 
 .rose-frame {
   position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(100cqw, 140.23cqh);
+  aspect-ratio: 1485 / 1059;
+  transform: translate(-50%, -50%);
+}
+
+.rose-motion {
+  position: absolute;
+  inset: 0;
   transform-origin: 50% 88%;
   will-change: transform;
 }

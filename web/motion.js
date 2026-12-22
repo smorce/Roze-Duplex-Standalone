@@ -9,25 +9,13 @@
   const twintails = document.getElementById('twintails');
   if (!portrait || !frame || !eyes || !twintails) return;
 
-  const ASPECT = 1485 / 1059; // idle.png
+
   const eyeUrls = {
     half: '/assets/eyes-half.jpg',
     closed: '/assets/eyes-closed.jpg',
     wide: '/assets/eyes-wide.jpg',
   };
   Object.values(eyeUrls).forEach((url) => { const i = new Image(); i.src = url; });
-
-  function fit() {
-    const w = portrait.clientWidth;
-    const h = portrait.clientHeight;
-    const fw = Math.min(w, h * ASPECT);
-    frame.style.width = `${fw}px`;
-    frame.style.height = `${fw / ASPECT}px`;
-    frame.style.left = `${(w - fw) / 2}px`;
-    frame.style.top = `${(h - fw / ASPECT) / 2}px`;
-  }
-  new ResizeObserver(fit).observe(portrait);
-  fit();
 
   let eyeShift = { x: 0, y: 0 };
   let nodUntil = 0;
