@@ -40,8 +40,6 @@ button { cursor: pointer; }
 
 .rose-frame {
   position: absolute;
-  left: 50%;
-  top: 50%;
   transform-origin: 50% 88%;
   will-change: transform;
 }

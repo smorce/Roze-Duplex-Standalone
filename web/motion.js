@@ -23,6 +23,8 @@
     const fw = Math.min(w, h * ASPECT);
     frame.style.width = `${fw}px`;
     frame.style.height = `${fw / ASPECT}px`;
+    frame.style.left = `${(w - fw) / 2}px`;
+    frame.style.top = `${(h - fw / ASPECT) / 2}px`;
   }
   new ResizeObserver(fit).observe(portrait);
   fit();
@@ -72,7 +74,7 @@
       nod = 9 * Math.sin(((now - nodStart) / 700) * Math.PI);
     }
     frame.style.transform =
-      `translate(-50%, -50%) translateY(${bob + nod}px) rotate(${sway}deg) scaleY(${breath})`;
+      `translateY(${bob + nod}px) rotate(${sway}deg) scaleY(${breath})`;
     // ツインテールは頭の動きに 0.22 秒遅れて逆位相で揺れる。
     const lag = 0.9 * Math.sin(((t - 0.22) / 7.3) * Math.PI * 2);
     twintails.style.transform = `rotate(${-lag}deg)`;
