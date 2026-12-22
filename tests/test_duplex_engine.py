@@ -8,6 +8,8 @@ import queue
 import threading
 import wave
 
+import pytest
+
 import duplex_engine
 
 
@@ -575,7 +577,7 @@ def test_reset_clears_state_and_atd():
 
 
 def test_ack_is_sent_first_and_its_echo_is_not_fed_back():
-    """割り込み直後に相づちを返し、その再生中のマイクは捨てる（自分の声を聞かせない）。"""
+    """割り込み直後に相づちを返し、その再生中の声でない chunk は捨てる（自分の声を聞かせない）。"""
     engine, atd, session, synth, sent = build([OP.END], tokens=50)
     synth.ack_wavs = [('あら、どうしたの？', b'RIFF-ack')]
     engine.set_playing(True)
@@ -586,16 +588,79 @@ def test_ack_is_sent_first_and_its_echo_is_not_fed_back():
                      and m.get('reason') == 'barge_in')
     assert interrupt['ack']['text'] == 'あら、どうしたの？'
     assert 'begin_correction' in session.events
-    assert session.audio == []          # 相づち再生中のマイクは追記しない（自己入力のゲート）
+    taken = list(session.audio)
+    assert taken                        # taken の chunk は相づちが鳴る前のユーザーの声
+    assert engine.ack_dropped == len(chunk(1))   # 判定なしの chunk は追記しない
     engine.set_playing(False)           # clear（ack がまだ始まっていない False）
-    assert session.audio == []
     engine.set_playing(True)            # 相づちの再生開始
     engine.set_playing(False)           # 相づちの再生が終わった
-    assert session.audio == []          # 保留していた分も後から追記しない（回り込み対策）
-    assert engine.ack_dropped > 0
+    assert session.audio == taken       # 捨てた分を後から追記しない（回り込み対策）
     atd.events = [None]
     engine.feed_mic(chunk(1))           # 相づちが終わった後のマイクは訂正へ入る
-    assert session.audio
+    assert len(session.audio) > len(taken)
+
+
+def test_user_speech_over_the_ack_is_kept_as_correction():
+    """相づちに重なった訂正（「3本」など）も、ATD がユーザーの声と判定した chunk は残す。"""
+    engine, atd, session, synth, sent = build([OP.END], tokens=50)
+    synth.ack_wavs = [('ん？', b'RIFF-ack')]
+    engine.set_playing(True)
+    engine.feed_mic(chunk(5))
+    atd.events = [OP.TAKEN, OP.USER_SPEAK, OP.USER_SPEAK]
+    engine.feed_mic(chunk(3))
+    assert engine.ack_playing is True   # 相づちは止めない（声の続きは taken を出さない）
+    assert engine.ack_kept == len(chunk(3))
+    assert engine.ack_dropped == 0
+    assert len(engine.correction_buf) == len(chunk(3))
+    assert engine.ack_trail == 'Tuu'
+
+
+def test_silence_and_third_party_over_the_ack_are_dropped():
+    """相づちだけが鳴っている chunk（無音・第三者・判定なし）は訂正音声に入れない。"""
+    engine, atd, session, synth, sent = build([OP.END], tokens=50)
+    synth.ack_wavs = [('ん？', b'RIFF-ack')]
+    engine.set_playing(True)
+    engine.feed_mic(chunk(5))
+    atd.events = [OP.TAKEN, '<|background_user_silent|>', '<|background_third_party|>', None,
+                  OP.USER_SPEAK]
+    engine.feed_mic(chunk(5))
+    assert engine.ack_dropped == len(chunk(3))
+    assert len(engine.correction_buf) == len(chunk(2))
+    assert engine.ack_trail == 'Tsx-u'
+    assert engine.stats()['ack_kept_bytes'] == len(chunk(2))
+
+
+@pytest.mark.parametrize('stop_event', [OP.RESUMED, OP.END, OP.EAGER])
+def test_chunk_that_stops_the_ack_is_judged_as_during_the_ack(stop_event):
+    """相づちを止めた chunk も相づち再生中の音。声の判定でなければ訂正音声に入れない。"""
+    engine, atd, session, synth, sent = build([OP.END], tokens=50)
+    synth.ack_wavs = [('ん？', b'RIFF-ack')]
+    engine.set_playing(True)
+    engine.feed_mic(chunk(5))
+    atd.events = [OP.TAKEN, stop_event]
+    engine.feed_mic(chunk(2))
+    assert engine.ack_playing is False
+    assert any(m.get('type') == 'interrupt' and m.get('reason') == 'ack_interrupt'
+               for m in sent)
+    assert len(engine.correction_buf) == len(chunk(1))   # taken の chunk だけ
+    assert engine.ack_dropped == len(chunk(1))
+    assert engine.ack_trail == 'T-'
+    atd.events = [None]
+    engine.feed_mic(chunk(1))           # 相づちを止めた後のマイクは訂正へ入る
+    assert len(engine.correction_buf) == len(chunk(2))
+
+
+def test_backchannel_over_the_ack_is_recorded_as_dropped():
+    engine, atd, session, synth, sent = build([OP.END], tokens=50)
+    synth.ack_wavs = [('ん？', b'RIFF-ack')]
+    engine.set_playing(True)
+    engine.feed_mic(chunk(5))
+    atd.events = [OP.TAKEN, OP.BACKCHANNEL]
+    engine.feed_mic(chunk(2))
+    assert engine.ack_playing is True
+    assert len(engine.correction_buf) == len(chunk(1))
+    assert engine.ack_dropped == len(chunk(1))
+    assert engine.ack_trail == 'Tb'
 
 
 def test_ack_phrases_rotate():
@@ -616,7 +681,7 @@ def test_ack_is_interrupted_by_a_user_event():
     assert engine.ack_playing is False
     assert any(m.get('type') == 'interrupt' and m.get('reason') == 'ack_interrupt'
                for m in sent)
-    assert session.audio                # 止めた chunk から訂正音声として追記する
+    assert session.audio                # taken の chunk は訂正音声として追記する
 
 
 def test_eager_starts_a_draft_and_end_without_extra_audio_keeps_it():

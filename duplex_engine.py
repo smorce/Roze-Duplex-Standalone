@@ -45,6 +45,11 @@ END = '<|user_turn_end|>'
 EAGER = '<|user_turn_end_eager|>'
 BACKCHANNEL = '<|user_backchannel|>'
 BACKGROUND = ('<|background_user_silent|>', '<|background_user_speak|>', '<|background_third_party|>')
+USER_SPEAK = '<|background_user_speak|>'
+# 相づちの再生中でも訂正音声として残す chunk。ATD がユーザーの声と判定したものだけ。
+ACK_KEEP = (TAKEN, USER_SPEAK)
+ACK_LABELS = {TAKEN: 'T', USER_SPEAK: 'u', '<|background_user_silent|>': 's',
+              '<|background_third_party|>': 'x', BACKCHANNEL: 'b'}
 
 CLAUSE_END = re.compile(r'[。、！？!?\n]')
 TAG = re.compile(r'\[([a-z_]{1,20})\]')
@@ -1074,6 +1079,8 @@ class DuplexEngine:
         self.ack_since = 0.0
         self.ack_text = ''
         self.ack_dropped = 0
+        self.ack_kept = 0
+        self.ack_trail = ''
         self.ack_index = 0
         self.spec_wavs = {}
         self.direct_seq = 0
@@ -1130,6 +1137,8 @@ class DuplexEngine:
         self.ack_since = 0.0
         self.ack_text = ''
         self.ack_dropped = 0
+        self.ack_kept = 0
+        self.ack_trail = ''
         self.spec_wavs = {}
         self.next_token_at = None
         self._clear_turn_draft()
@@ -1281,7 +1290,7 @@ class DuplexEngine:
             self.interjection_buf = b''
         if self.collecting:
             # 割り込み直後の音声（taken の判定に使った chunk を含む）を訂正として溜める。
-            self._add_correction_audio(step)
+            self._add_correction_audio(step, event)
         elif self.mode == 'user':
             self.tick_buf += step
             self._update_turn_draft(event)
@@ -1301,16 +1310,19 @@ class DuplexEngine:
             self._finalize_user()
         self.chunk += 1
 
-    def _add_correction_audio(self, step):
-        """訂正音声を溜める。相づちの再生中は、自分の声の回り込みを避けるため捨てる。
+    def _add_correction_audio(self, step, event=None, during_ack=None):
+        """訂正音声を溜める。相づちの再生中は、ATD がユーザーの声と判定した chunk だけ残す。
 
-        相づちの再生中に溜めて後から追記すると、スピーカーから回った相づち自身を
-        訂正音声としてモデルに聞かせてしまう（実測で確認）。捨てるのは相づちが
-        鳴っている数百 ms だけで、ユーザーが話し始めた chunk からは追記する。
+        相づちの再生中を全部溜めると、スピーカーから回った相づち自身を訂正音声として
+        モデルに聞かせてしまう（実測で確認）。一方で全部捨てると、相づちに重なった
+        訂正の数字（「3本」など）が抜け、訂正が失敗する（破棄 0.9 秒以上で 3/20）。
         """
-        if self.ack_playing:
-            self.ack_dropped += len(step)
-            return
+        if self.ack_playing if during_ack is None else during_ack:
+            self.ack_trail += ACK_LABELS.get(event, '-')
+            if event not in ACK_KEEP:
+                self.ack_dropped += len(step)
+                return
+            self.ack_kept += len(step)
         self.correction_buf += step
         self.correction_pending += step
         if self.asr_stream is not None:
@@ -1596,6 +1608,7 @@ class DuplexEngine:
         self.ack_playing = ack is not None
         self.ack_started = False
         self.ack_since = time.monotonic()
+        self.ack_trail = ''
         # 割り込まれた元の発話も、遅れて文字起こしを出して履歴に残す（訂正の前の行）。
         # 訂正の音声ブロックを開くとこの音声は消えるので、開く前に渡す。
         turn, reply = self.chat_turn, self.chat_reply
@@ -1638,13 +1651,12 @@ class DuplexEngine:
         return item
 
     def _collect_correction(self, event, step):
-        if self.ack_playing and event in (TAKEN, RESUMED, END, EAGER):
+        # 相づちを止めた chunk も、ATD が聞いた時点では相づちの再生中の音。
+        during_ack = self.ack_playing
+        if during_ack and event in (TAKEN, RESUMED, END, EAGER):
             # 相づちの再生中でも、ユーザーが話し始めたら相づちだけ止める。
             self._stop_ack()
-        if event == BACKCHANNEL and self.ack_playing:
-            # 再生中の相づち音声と自分の「うんうん」は、訂正の音声ブロックに入れない。
-            return
-        self._add_correction_audio(step)
+        self._add_correction_audio(step, event, during_ack)
         if (not self.provisional and self.session.block_active
                 and self.partial_deadline is not None
                 and time.monotonic() >= self.partial_deadline):
@@ -1766,8 +1778,8 @@ class DuplexEngine:
             self._emit_kept(clause)
         self.spec_wavs.clear()
         self.kept_clauses += len(kept)
-        log.info('correction collected %.2fs; answer again (kept %d clauses)',
-                 len(correction) / 2 / SR, len(kept))
+        log.info('correction collected %.2fs; answer again (kept %d clauses, ack chunks %s)',
+                 len(correction) / 2 / SR, len(kept), self.ack_trail or '-')
         if draft_finished:
             # eager 後のドラフトだけで最後まで話し終えていた。文節を送ってターンを閉じる。
             self._settle_generation()
@@ -1979,6 +1991,7 @@ class DuplexEngine:
                 'grace_cancelled': self.policy.grace_cancelled, 'barge_ins': self.policy.barge_ins,
                 'backchannels': self.policy.backchannels, 'echo_dropped_bytes': self.echo_dropped,
                 'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
+                'ack_kept_bytes': self.ack_kept,
                 'provisional': self.provisional,
                 'turn_drafts': self.turn_drafts, 'turn_drafts_used': self.turn_drafts_used,
                 'latency_last': self.trace.last,
