@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import array
 import base64
+import functools
 import io
 import json
 import logging
@@ -256,6 +257,62 @@ def _rms_dbfs(pcm):
     return round(20 * math.log10(max(rms, 1.0) / 32768.0), 1)
 
 
+# シャドーの仮 grace。(p2 の下限, chunk 数) を上から見て最初に当てはまるものを使う。
+# p2 は aggregator が 0.6 と比べる値なので、0.6 未満（無音タイムアウトなど確率以外の規則で
+# 出た END）と確信度なしは短縮しない。0.6 からの余裕 0.2 ごとに 1 chunk ずつ短くする。
+SHADOW_GRACE = ((1.0, 1), (0.8, 2), (0.6, 3))
+SHADOW_GRACE_MAX = 4
+
+
+def shadow_grace(p2):
+    """確信度 p2 から決める仮の grace（chunk 数）。記録用で、実際の確定には使わない。"""
+    if p2 is not None:
+        p2 = round(p2, 3)       # ログの桁に合わせ、集計ツールの再計算と境界で食い違わせない
+        for lower, chunks in SHADOW_GRACE:
+            if p2 >= lower:
+                return chunks
+    return SHADOW_GRACE_MAX
+
+
+def shadow_result(rec, grace):
+    """grace chunk で確定していたらどうなったか。戻りは (結果, 短縮できた chunk 数か None)。
+
+    early: 実際より早く確定し、実際の確定まで再開なし / false_end: 確定した後に再開が来た /
+    cancelled: 仮 grace の内に再開し、短縮しても取り消せた / superseded: 仮 grace の内に次の
+    END（EAGER は次の EAGER も）が来て数え直し / same: 実際の確定も仮 grace 以内 /
+    None: 結果不明。確定せずに満了した記録（expired）は、満了から実際の確定までの再開を
+    追えていないので、ここに含める。grace ちょうどの chunk のイベントは、エンジンと同じく
+    確定より先に見る。
+    """
+    if rec['outcome'] not in ('resumed', 'expired', 'committed'):
+        return None, None
+    if rec['next'] is not None and rec['next'] <= grace:
+        return 'superseded', None
+    if rec['outcome'] == 'expired':
+        return None, None
+    if rec['outcome'] == 'resumed':
+        return ('false_end' if rec['resumed'] > grace else 'cancelled'), None
+    if rec['waited'] <= grace:
+        return 'same', 0
+    return 'early', rec['waited'] - grace
+
+
+def _audit_only(method):
+    """計測の例外で音声処理を止めない。途中の記録は捨て、件数だけ残す（traceback は初回だけ）。"""
+    @functools.wraps(method)
+    def guarded(self, *args):
+        try:
+            method(self, *args)
+        except Exception:
+            self.errors += 1
+            self.open = []
+            self._forget_previous()
+            self.gap = True
+            if self.errors == 1:
+                log.exception('end audit failed; audio continues')
+    return guarded
+
+
 class EndAudit:
     """EAGER / END ごとに確信度を残し、grace 内に発話が再開したか（誤 END）を記録する。
 
@@ -269,6 +326,8 @@ class EndAudit:
     outcome は観測の閉じ方: resumed（誤 END）/ expired（待ちの無いまま窓を満了）/
     committed（ターン・訂正が確定。END の grace 満了による確定を含む）/ unknown（リセットで打ち切り。誤 END 率の分母に入れない）/
     outside（grace の適用外の model モード。確信度だけ残し、再開は観測しない）。
+    waited は閉じるまでの chunk 数、next は数え直しになる次の END / EAGER までの chunk 数。
+    shadow は確信度から決めた仮 grace、sh_result / sh_saved はそれで確定していた場合の結果。
     """
 
     def __init__(self, window=4, keep=200):
@@ -277,36 +336,52 @@ class EndAudit:
         self.open = []
         self.records = []
         self.counts = {}
+        self._forget_previous()
+        self.errors = 0
+
+    def _forget_previous(self):
         self.prev_probs = None
         self.prev_pcm = b''
         self.quiet = 0
+        self.gap = False        # 直前の chunk の計測が例外で抜けたか
 
+    @_audit_only
     def observe(self, chunk, event, result, pcm, kind):
         if event in (TAKEN, RESUMED):
             for rec in self.open:
                 rec['resumed'] = chunk - rec['chunk']
                 rec['by'] = 'taken' if event == TAKEN else 'resumed'
-            self._close(lambda rec: True, 'resumed')
+            self._close(lambda rec: True, 'resumed', chunk)
         probs = getattr(result, 'probs', None)
         if probs is not None and len(probs) != len(ATD_TURN_ORDER):
             probs = None
         if event in (EAGER, END):
+            for rec in self.open:
+                if rec['next'] is None and (event == END or rec['event'] == 'eager'):
+                    rec['next'] = chunk - rec['chunk']
             rec = self._record(chunk, event, result, probs, pcm, kind or 'outside')
             if kind is None:
-                self._close_now(rec, 'outside')
+                self._close_now(rec, 'outside', chunk)
             else:
                 self.open.append(rec)
         raw = getattr(result, 'raw_token', None)
-        self.quiet = self.quiet + 1 if raw == BG_SILENT else 0
+        if raw != BG_SILENT:
+            self.quiet = 0
+        elif self.gap or self.quiet is None:
+            self.quiet = None   # 抜けた chunk から続く無音は、長さが分からない
+        else:
+            self.quiet += 1
         self.prev_probs = probs
         self.prev_pcm = pcm
+        self.gap = False
 
     def _record(self, chunk, event, result, probs, pcm, kind):
         column = ATD_TURN_ORDER.index(event)
         p = p2 = p_end = p_eager = None
         if probs is not None:
             p = probs[column]
-            p2 = p + (self.prev_probs[column] if self.prev_probs is not None else 0.0)
+            if not self.gap:    # 直前の chunk が抜けていれば、合算は作れない（確信度なし）
+                p2 = p + (self.prev_probs[column] if self.prev_probs is not None else 0.0)
             p_end = probs[ATD_TURN_ORDER.index(END)]
             p_eager = probs[ATD_TURN_ORDER.index(EAGER)]
         raw = getattr(result, 'raw_token', None)
@@ -316,35 +391,40 @@ class EndAudit:
                 'rule': (getattr(result, 'state_machine_rule', None)
                          or getattr(result, 'aggregator_rule', None)),
                 'rms': _rms_dbfs(pcm), 'prev_rms': _rms_dbfs(self.prev_pcm),
-                'quiet': self.quiet, 'resumed': None, 'by': None, 'outcome': None}
+                'quiet': None if self.gap else self.quiet, 'resumed': None, 'by': None, 'outcome': None,
+                'waited': None, 'next': None, 'shadow': shadow_grace(p2),
+                'sh_result': None, 'sh_saved': None}
 
+    @_audit_only
     def expire(self, chunk, waiting):
         """chunk の処理の終わりに呼ぶ。エンジンが確定を待っていなければ、窓を過ぎた記録を閉じる。"""
         if not waiting:
-            self._close(lambda rec: chunk - rec['chunk'] >= self.window, 'expired')
+            self._close(lambda rec: chunk - rec['chunk'] >= self.window, 'expired', chunk)
 
-    def settle(self):
+    @_audit_only
+    def settle(self, chunk):
         """ターン・訂正が確定した。窓の途中でも、その後の発話は再開ではないので閉じる。"""
-        self._close(lambda rec: True, 'committed')
+        self._close(lambda rec: True, 'committed', chunk)
 
+    @_audit_only
     def reset(self):
         """エンジンのリセット（chunk 番号と ATD も初期化される）。窓の途中の記録は結果不明。"""
+        self._forget_previous()
         self._close(lambda rec: True, 'unknown')
-        self.prev_probs = None
-        self.prev_pcm = b''
-        self.quiet = 0
 
-    def _close(self, done, outcome):
+    def _close(self, done, outcome, chunk=None):
         still = []
         for rec in self.open:
             if done(rec):
-                self._close_now(rec, outcome)
+                self._close_now(rec, outcome, chunk)
             else:
                 still.append(rec)
         self.open = still
 
-    def _close_now(self, rec, outcome):
+    def _close_now(self, rec, outcome, chunk):
         rec['outcome'] = outcome
+        rec['waited'] = None if chunk is None else chunk - rec['chunk']
+        rec['sh_result'], rec['sh_saved'] = shadow_result(rec, rec['shadow'])
         self.records = (self.records + [rec])[-self.keep:]
         count = self.counts.setdefault('%s/%s' % (rec['kind'], rec['event']),
                                        {'n': 0, 'resumed': 0})
@@ -357,10 +437,12 @@ class EndAudit:
         log.info('end audit %s', ' '.join(
             '%s=%s' % (key, _audit_value(rec[key]))
             for key in ('kind', 'event', 'chunk', 'p', 'p2', 'p_end', 'p_eager', 'raw',
-                        'rule', 'rms', 'prev_rms', 'quiet', 'resumed', 'by', 'outcome')))
+                        'rule', 'rms', 'prev_rms', 'quiet', 'resumed', 'by', 'outcome',
+                        'waited', 'next', 'shadow', 'sh_result', 'sh_saved')))
 
     def summary(self):
-        return {key: dict(value) for key, value in self.counts.items()}
+        counts = {key: dict(value) for key, value in self.counts.items()}
+        return {**counts, 'errors': self.errors} if self.errors else counts
 
 
 def _audit_value(value):
@@ -1741,7 +1823,7 @@ class DuplexEngine:
         self._end_asr_turn()
         self.chat_reply += 1
         self.trace.mark('commit')
-        self.end_audit.settle()
+        self.end_audit.settle(self.chunk)
         drafted = self._settle_turn_draft()
         if drafted:
             size = self.tick_samples * 2
@@ -1934,7 +2016,7 @@ class DuplexEngine:
     def _finish_correction(self):
         self._end_asr_turn()
         self.trace.mark('commit')
-        self.end_audit.settle()
+        self.end_audit.settle(self.chunk)
         correction = self.correction_buf
         pending = self.correction_pending
         self.correction_pending = b''

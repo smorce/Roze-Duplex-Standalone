@@ -3,6 +3,9 @@
 `end audit` 行（確信度つき）があればそれを使う。無い古いログは `atd <event> chunk=N mode=M`
 行から、イベント種別・発話長・直前 EAGER の有無だけで集計する（確信度・音量は「不足」）。
 
+確信度つきの行にシャドー項目（waited / next）があれば、仮 grace を 1〜3 chunk とした場合と
+エンジンの規則（shadow_grace）の場合の、短縮時の誤END率と短縮できた時間も出す。p2 が無い行は「不足」。
+
     python tools/end_audit_table.py /tmp/roze-bench/*engine*.log
 """
 from __future__ import annotations
@@ -11,6 +14,11 @@ import argparse
 import re
 import sys
 from collections import defaultdict
+from pathlib import Path
+from statistics import median
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from duplex_engine import CHUNK_S, shadow_grace, shadow_result  # noqa: E402
 
 ATD = re.compile(r'INFO atd <\|(\w+)\|> chunk=(\d+) mode=(\w+)')
 AUDIT = re.compile(r'INFO end audit (.*)$')
@@ -135,6 +143,9 @@ def audit_records(lines):
             rec[key] = None if rec.get(key, '-') == '-' else float(rec[key])
         rec['quiet'] = int(rec['quiet']) if rec.get('quiet', '-') != '-' else None
         rec['resumed'] = None if rec.get('resumed', '-') == '-' else int(rec['resumed'])
+        rec['has_shadow'] = 'waited' in rec
+        for key in ('waited', 'next'):
+            rec[key] = int(rec[key]) if rec.get(key, '-') != '-' else None
         rec.setdefault('outcome', 'resumed' if rec['resumed'] is not None else 'expired')
         records.append(rec)
     return records
@@ -163,6 +174,38 @@ def table(records, title, key):
         rate = ('不足' if len(rows) < MIN_TRIALS
                 else '%.0f%% (%d/%d)' % (100 * hits / len(rows), hits, len(rows)))
         out.append('| %s | %s | %s | %d | %d | %s |' % (kind, event, label, len(rows), hits, rate))
+    return '\n'.join(out) + '\n'
+
+
+def shadow_table(records, title, grace_of):
+    """仮 grace で確定していた場合の表。誤END率の分母は、短縮が起きた件数（early + false_end）。
+
+    短縮時間は early だけで測る（誤ENDの分は短縮に数えない）。実際の確定まで追えなかった
+    記録（expired の EAGER など）は「結果不明」とし、分母に入れない。
+    """
+    groups = defaultdict(list)
+    for rec in records:
+        grace = grace_of(rec)
+        groups[(rec['kind'], rec['event'], band(rec['p2'], [0.6, 0.8, 1.0]), grace)].append(
+            shadow_result(rec, grace))
+    out = ['### ' + title, '',
+           '| 種別 | イベント | p2 | 仮grace | 試行数 | 結果不明 | 数え直し | 取消し可 | 短縮なし | 短縮 '
+           '| 短縮時の誤END率 | 短縮時間 中央値 | 短縮時間 合計 |',
+           '|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+    for (kind, event, label, grace), rows in sorted(groups.items()):
+        count = defaultdict(int)
+        for result, _ in rows:
+            count[result] += 1
+        cut = count['early'] + count['false_end']
+        saved = [chunks * CHUNK_S for result, chunks in rows
+                 if result == 'early']
+        rate = ('不足' if cut < MIN_TRIALS else '%.0f%% (%d/%d)'
+                % (100 * count['false_end'] / cut, count['false_end'], cut))
+        out.append('| %s | %s | %s | %d | %d | %d | %d | %d | %d | %d | %s | %s | %s |' % (
+            kind, event, label, grace, len(rows), count[None], count['superseded'],
+            count['cancelled'], count['same'], cut, rate,
+            '%.2fs (n=%d)' % (median(saved), len(saved)) if len(saved) >= MIN_TRIALS else '不足',
+            '%.2fs' % sum(saved) if saved else '-'))
     return '\n'.join(out) + '\n'
 
 
@@ -196,6 +239,18 @@ def main(argv=None):
         print(table(audited, '2 chunk 合算 p2', lambda r: band(r['p2'], [0.6, 0.9, 1.2, 1.5])))
         print(table(audited, '直前の無音 chunk 数', lambda r: band(r['quiet'], [1, 2, 4, 8])))
         print(table(audited, '直前 chunk の音量', lambda r: band(r['prev_rms'], [-60, -50, -40], 'dB')))
+    with_fields = [r for r in audited if r['has_shadow']]
+    shadowed = [r for r in with_fields if r['p2'] is not None]
+    print('シャドー: 集計 %d 件 / 不足 %d 件（シャドー項目なし %d、確信度なし %d、'
+          '確信度の記録がない旧形式 %d）\n' % (
+              len(shadowed), len(audited) - len(shadowed) + len(legacy),
+              len(audited) - len(with_fields), len(with_fields) - len(shadowed), len(legacy)))
+    if shadowed:
+        print(shadow_table(shadowed, 'シャドー: エンジンの規則（p2 から決めた仮 grace）',
+                           lambda r: shadow_grace(r['p2'])))
+        for grace in (1, 2, 3):
+            print(shadow_table(shadowed, 'シャドー: 全区間を %d chunk とした場合' % grace,
+                               lambda r: grace))
     if legacy:
         print(table(legacy, '旧形式: 種別のみ', lambda r: '全体'))
         print(table(legacy, '旧形式: 発話長（直前 TAKEN/RESUMED からの chunk）',
