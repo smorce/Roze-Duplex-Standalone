@@ -46,6 +46,11 @@ EAGER = '<|user_turn_end_eager|>'
 BACKCHANNEL = '<|user_backchannel|>'
 BACKGROUND = ('<|background_user_silent|>', '<|background_user_speak|>', '<|background_third_party|>')
 USER_SPEAK = '<|background_user_speak|>'
+BG_SILENT = '<|background_user_silent|>'
+BG_SPEAK = USER_SPEAK
+# ATD の probs の列順（decode_chain.TURN_TOKEN_ORDER と同じ）。
+ATD_TURN_ORDER = (BG_SILENT, BG_SPEAK, '<|background_third_party|>', TAKEN, BACKCHANNEL,
+                  EAGER, RESUMED, END)
 # 相づちの再生中でも訂正音声として残す chunk。ATD がユーザーの声と判定したものだけ。
 ACK_KEEP = (TAKEN, USER_SPEAK)
 ACK_LABELS = {TAKEN: 'T', USER_SPEAK: 'u', '<|background_user_silent|>': 's',
@@ -224,6 +229,129 @@ class LatencyTrace:
             self.job += 1
             for name in self.DRAFT:
                 self.marks.pop(name, None)
+
+
+def _rms_dbfs(pcm):
+    samples = array.array('h', pcm[:len(pcm) // 2 * 2])
+    if not samples:
+        return None
+    rms = math.sqrt(sum(x * x for x in samples) / len(samples))
+    return round(20 * math.log10(max(rms, 1.0) / 32768.0), 1)
+
+
+class EndAudit:
+    """EAGER / END ごとに確信度を残し、grace 内に発話が再開したか（誤 END）を記録する。
+
+    計測だけで、確定・取消しの判断には使わない。確信度は ATD の 8 クラス probs から取る
+    （p はその chunk、p2 は前の chunk との合算で、aggregator が閾値 0.6 と比べる値）。
+    resumed は END / EAGER から何 chunk 後に TAKEN / RESUMED が来たか（窓内に無ければ None）。
+    窓は「エンジンが実際に確定を待っている間」: 通常ターンは END の grace、訂正は END の grace
+    （先行生成中は provisional_grace_chunks）と EAGER の確認窓。待ちが無い間は、起点から
+    window chunk（EAGER の確認窓と同じ 4）で満了とする。後続の END が待ちを始めれば、先の
+    EAGER の窓もその待ちが終わるまで延びる。
+    outcome は観測の閉じ方: resumed（誤 END）/ expired（待ちの無いまま窓を満了）/
+    committed（ターン・訂正が確定。END の grace 満了による確定を含む）/ unknown（リセットで打ち切り。誤 END 率の分母に入れない）/
+    outside（grace の適用外の model モード。確信度だけ残し、再開は観測しない）。
+    """
+
+    def __init__(self, window=4, keep=200):
+        self.window = window
+        self.keep = keep
+        self.open = []
+        self.records = []
+        self.counts = {}
+        self.prev_probs = None
+        self.prev_pcm = b''
+        self.quiet = 0
+
+    def observe(self, chunk, event, result, pcm, kind):
+        if event in (TAKEN, RESUMED):
+            for rec in self.open:
+                rec['resumed'] = chunk - rec['chunk']
+                rec['by'] = 'taken' if event == TAKEN else 'resumed'
+            self._close(lambda rec: True, 'resumed')
+        probs = getattr(result, 'probs', None)
+        if probs is not None and len(probs) != len(ATD_TURN_ORDER):
+            probs = None
+        if event in (EAGER, END):
+            rec = self._record(chunk, event, result, probs, pcm, kind or 'outside')
+            if kind is None:
+                self._close_now(rec, 'outside')
+            else:
+                self.open.append(rec)
+        raw = getattr(result, 'raw_token', None)
+        self.quiet = self.quiet + 1 if raw == BG_SILENT else 0
+        self.prev_probs = probs
+        self.prev_pcm = pcm
+
+    def _record(self, chunk, event, result, probs, pcm, kind):
+        column = ATD_TURN_ORDER.index(event)
+        p = p2 = p_end = p_eager = None
+        if probs is not None:
+            p = probs[column]
+            p2 = p + (self.prev_probs[column] if self.prev_probs is not None else 0.0)
+            p_end = probs[ATD_TURN_ORDER.index(END)]
+            p_eager = probs[ATD_TURN_ORDER.index(EAGER)]
+        raw = getattr(result, 'raw_token', None)
+        return {'kind': kind, 'event': 'end' if event == END else 'eager', 'chunk': chunk,
+                'p': p, 'p2': p2, 'p_end': p_end, 'p_eager': p_eager,
+                'raw': raw.strip('<|>') if raw else None,
+                'rule': (getattr(result, 'state_machine_rule', None)
+                         or getattr(result, 'aggregator_rule', None)),
+                'rms': _rms_dbfs(pcm), 'prev_rms': _rms_dbfs(self.prev_pcm),
+                'quiet': self.quiet, 'resumed': None, 'by': None, 'outcome': None}
+
+    def expire(self, chunk, waiting):
+        """chunk の処理の終わりに呼ぶ。エンジンが確定を待っていなければ、窓を過ぎた記録を閉じる。"""
+        if not waiting:
+            self._close(lambda rec: chunk - rec['chunk'] >= self.window, 'expired')
+
+    def settle(self):
+        """ターン・訂正が確定した。窓の途中でも、その後の発話は再開ではないので閉じる。"""
+        self._close(lambda rec: True, 'committed')
+
+    def reset(self):
+        """エンジンのリセット（chunk 番号と ATD も初期化される）。窓の途中の記録は結果不明。"""
+        self._close(lambda rec: True, 'unknown')
+        self.prev_probs = None
+        self.prev_pcm = b''
+        self.quiet = 0
+
+    def _close(self, done, outcome):
+        still = []
+        for rec in self.open:
+            if done(rec):
+                self._close_now(rec, outcome)
+            else:
+                still.append(rec)
+        self.open = still
+
+    def _close_now(self, rec, outcome):
+        rec['outcome'] = outcome
+        self.records = (self.records + [rec])[-self.keep:]
+        count = self.counts.setdefault('%s/%s' % (rec['kind'], rec['event']),
+                                       {'n': 0, 'resumed': 0})
+        if outcome in ('unknown', 'outside'):
+            # 再開を観測できていない。誤 END 率の分母（n）には入れない。
+            count[outcome] = count.get(outcome, 0) + 1
+        else:
+            count['n'] += 1
+            count['resumed'] += outcome == 'resumed'
+        log.info('end audit %s', ' '.join(
+            '%s=%s' % (key, _audit_value(rec[key]))
+            for key in ('kind', 'event', 'chunk', 'p', 'p2', 'p_end', 'p_eager', 'raw',
+                        'rule', 'rms', 'prev_rms', 'quiet', 'resumed', 'by', 'outcome')))
+
+    def summary(self):
+        return {key: dict(value) for key, value in self.counts.items()}
+
+
+def _audit_value(value):
+    if value is None:
+        return '-'
+    if isinstance(value, float):
+        return '%.3f' % value
+    return str(value)
 
 
 class TurnPolicy:
@@ -1019,6 +1147,7 @@ class DuplexEngine:
         # 発話中の途中経過を出す ASR（None なら従来どおり確定時に一括で文字起こし）。
         self.asr_stream = asr_stream
         self.policy = TurnPolicy(grace_chunks)
+        self.end_audit = EndAudit()
         self.tick_samples = tick_samples
         # 生成の速さ。日本語の音声は 4〜7 token/s 程度なので、それに合わせる。
         # マイクの到着とは切り離し、pump() を定期実行して進める（発話後にマイクが
@@ -1144,6 +1273,7 @@ class DuplexEngine:
         self._clear_turn_draft()
         self.idle_after_reply = False
         self.policy.reset()
+        self.end_audit.reset()
         self.session.reset()
         self.atd.reset()
         if self.asr_stream is not None:
@@ -1271,6 +1401,9 @@ class DuplexEngine:
             self.send({'type': 'turn', 'event': event, 'chunk': self.chunk,
                        'playing': self.playing, 'mode': self.mode,
                        'step_ms': round(getattr(result, 'step_ms', 0.0), 2)})
+        self.end_audit.observe(self.chunk, event, result, step,
+                               'correction' if self.collecting
+                               else 'turn' if self.mode == 'user' else None)
         if self.collecting or self.mode == 'user':
             if event in (EAGER, END):
                 self.trace.mark('eager' if event == EAGER else 'end', latest=True)
@@ -1278,6 +1411,9 @@ class DuplexEngine:
                 self.trace.forget('eager', 'end')
         if self.collecting:
             self._collect_correction(event, step)
+            self.end_audit.expire(self.chunk, self.collecting and (
+                self.correction_end is not None
+                or (self.provisional and self.eager_chunk is not None)))
             self.chunk += 1
             return
         if decision == 'barge_in':
@@ -1308,6 +1444,7 @@ class DuplexEngine:
             self._keep_asr_tail(step)
         if self.mode == 'user' and self.policy.due(self.chunk):
             self._finalize_user()
+        self.end_audit.expire(self.chunk, self.policy.end_pending is not None)
         self.chunk += 1
 
     def _add_correction_audio(self, step, event=None, during_ack=None):
@@ -1534,6 +1671,7 @@ class DuplexEngine:
         self._end_asr_turn()
         self.chat_reply += 1
         self.trace.mark('commit')
+        self.end_audit.settle()
         drafted = self._settle_turn_draft()
         if drafted:
             size = self.tick_samples * 2
@@ -1726,6 +1864,7 @@ class DuplexEngine:
     def _finish_correction(self):
         self._end_asr_turn()
         self.trace.mark('commit')
+        self.end_audit.settle()
         correction = self.correction_buf
         pending = self.correction_pending
         self.correction_pending = b''
@@ -1995,6 +2134,7 @@ class DuplexEngine:
                 'provisional': self.provisional,
                 'turn_drafts': self.turn_drafts, 'turn_drafts_used': self.turn_drafts_used,
                 'latency_last': self.trace.last,
+                'end_audit': self.end_audit.summary(),
                 'kept_clauses': self.kept_clauses,
                 **(self.asr_stream.stats() if self.asr_stream is not None else {}),
                 **getattr(self.session, 'stats', lambda: {})()}
