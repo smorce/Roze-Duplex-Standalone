@@ -46,9 +46,9 @@ use = []
 name = "はぁ？"
 words = ["はぁ", "はあ", "はぁっ"]
 kinds = ["question"]
-text = "はぁ!?"
+text = "は？"
 tag = "[annoyed, disbelief]"
-use = []
+use = ["t3"]
 
 [[entry]]
 name = "ん？"
@@ -105,3 +105,35 @@ kinds = ["question"]
 text = "へぇ？"
 tag = "[curious, questioning]"
 use = []
+
+[[entry]]
+name = "おっ"
+words = ["おっ", "おぉっ"]
+kinds = ["plain", "exclaim"]
+text = "おっ。"
+tag = "[pleasantly surprised]"
+use = ["t2"]
+
+[[entry]]
+name = "ほんと？"
+words = ["ほんと", "ほんとう"]
+kinds = ["question"]
+text = "ほんと？"
+tag = "[playfully doubtful]"
+use = ["t1"]
+
+[[entry]]
+name = "やるじゃん"
+words = ["やるじゃん", "やるじゃんっ"]
+kinds = ["plain", "exclaim"]
+text = "やるじゃん。"
+tag = "[reluctantly impressed]"
+use = ["t2"]
+
+[[entry]]
+name = "まったく"
+words = ["まったく", "まったくっ"]
+kinds = ["plain", "exclaim"]
+text = "まったく。"
+tag = "[exasperated, sighing]"
+use = ["t3"]
