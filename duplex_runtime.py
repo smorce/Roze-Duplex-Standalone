@@ -197,7 +197,7 @@ class DuplexRuntime:
                 except (KeyError, ValueError):
                     ack = None
             if ack:
-                message['ack'] = ack
+                message['ack'] = {**ack, 'voice': message.get('voice')}
             self.on_interrupt(message)
         elif kind == 'turn':
             log.debug('duplex turn %s', message)
@@ -275,13 +275,18 @@ class DuplexRuntime:
             return False
         return self._put({'type': 'text', 'text': text})
 
-    def set_playing(self, playing, pause=False):
-        """pause は、文節が残っているが声は出ていない間（足した無音、次の文節の準備中）。"""
+    def set_playing(self, playing, pause=False, voice=None):
+        """pause は、文節が残っているが声は出ていない間（足した無音、次の文節の準備中）。
+
+        voice は鳴っている音声（False のときは、終わりの通知が届いた音声）の、engine が付けた id。
+        engine の記録用にそのまま返す。
+        """
         playing, pause = bool(playing), bool(playing and pause)
         if (playing, pause) == (self._playing, self._pause):
             return
         self._playing, self._pause = playing, pause
-        self._put({'type': 'playing', 'playing': playing, **({'pause': True} if pause else {})})
+        self._put({'type': 'playing', 'playing': playing, **({'pause': True} if pause else {}),
+                   **({'voice': voice} if voice else {})})
 
     def reset(self):
         """会話をクリアする。engine が reset_ok を返すまでに届く音声などは捨てる。"""

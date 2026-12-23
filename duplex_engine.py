@@ -19,6 +19,7 @@ import base64
 import collections
 import functools
 import io
+import itertools
 import json
 import logging
 import math
@@ -31,7 +32,9 @@ import sys
 import threading
 import time
 import wave
+from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from interjections import ClipCache, InterjectionBank
 
@@ -343,6 +346,54 @@ def _audit_only(method):
             if self.errors == 1:
                 log.exception('end audit failed; audio continues')
     return guarded
+
+
+class VoiceLog:
+    """どの音声がいつ鳴ったかの記録を、専用のファイルへ別スレッドで書く（計測だけ）。
+
+    送る音声に id を付け、再生状態と一緒に返ってきた id を記録する。put は音声処理のロックの中で
+    呼ばれるので、待たず、例外も返さない。logging を通すと、出力先が詰まったときに同じ handler を使う
+    ほかのログまで待つため、使わない。directory を決めて start するまでは何も書かない。
+    """
+
+    def __init__(self):
+        self.token = uuid4().hex[:8]    # engine の起動ごとに変わる。別の起動の音声と混同しない
+        self.serial = itertools.count(1)
+        self.directory = None
+        self.queue = queue.Queue(maxsize=1000)
+        self.thread = None
+
+    def next_id(self):
+        return '%s-%d' % (self.token, next(self.serial))
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._loop, name='voice-log', daemon=True)
+            self.thread.start()
+
+    def put(self, state, voice):
+        if self.directory is None:
+            return
+        try:
+            now = datetime.now().isoformat(' ', 'milliseconds').replace('.', ',')
+            self.queue.put_nowait('%s voice %s %s\n' % (now, state, voice or '?'))
+        except Exception:  # noqa: BLE001  あふれた分は捨てる。集計では「確認できない」になる
+            pass
+
+    def _loop(self):
+        while True:
+            line = self.queue.get()
+            try:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                with open(self.directory / (self.token + '.log'), 'a', encoding='utf-8') as out:
+                    out.write(line)
+            except Exception:  # noqa: BLE001  書けなかった分も、集計では「確認できない」になる
+                pass
+            finally:
+                self.queue.task_done()
+
+
+VOICE_LOG = VoiceLog()
 
 
 class EndAudit:
@@ -1475,6 +1526,8 @@ class DuplexEngine:
         self.mode = 'idle'          # idle / user / model
         self.playing = False
         self.playing_pause = False  # 再生中のうち、声が出ていない間
+        self.voice_logged = False   # 最後に記録した声の状態（計測だけ。判断には使わない）
+        self.voice_id = None        # その声の id
         self.playback_pending = False
         self.generation_done = False
         self.chunk = 0
@@ -1591,12 +1644,27 @@ class DuplexEngine:
             # 画面もクリアされるので、未返却の途中経過は捨てる（次のターンへ持ち越さない）。
             self.asr_stream.drop_turns()
 
-    def set_playing(self, playing, pause=False):
-        """再生状態。pause は、文節が残っているが声は出ていない間（足した無音、次の文節の準備中）。"""
+    def set_playing(self, playing, pause=False, voice=None):
+        """再生状態。pause は、文節が残っているが声は出ていない間（足した無音、次の文節の準備中）。
+
+        voice は鳴っている音声の id。False のときは、ブラウザから終わりの通知が届いた音声の id で、
+        切断やクリアで止まったときは付かない。記録だけに使う。
+        """
         playing = bool(playing)
         was_playing = self.playing
+        was_voice = was_playing and not self.playing_pause
         self.playing = playing
         self.playing_pause = playing and bool(pause)
+        sounding = playing and not self.playing_pause
+        # 声の途中で reset されると off が届かないことがある。その次の声も新しい声として数える。
+        if sounding != self.voice_logged or (sounding and not was_voice):
+            # tools/turn_gaps.py が、声の鳴り始めと終わりの時刻として読む。
+            self.voice_logged = sounding
+            if sounding:
+                self.voice_id = voice
+                VOICE_LOG.put('on', voice)
+            elif voice and voice == self.voice_id:
+                VOICE_LOG.put('off', voice)     # 終わりの通知がない停止は、声の終わりとして残さない
         if playing:
             # 生成完了より再生開始が遅れても、ここまで generation_done を保持する。
             self.playback_pending = False
@@ -3418,8 +3486,10 @@ class EngineServer:
         self.pumping.start()
 
     def send(self, message):
-        log.info('send %s (%s bytes of wav)', message.get('type'), len(message.get('wav') or ''))
-        self.out.put(message)
+        voice = VOICE_LOG.next_id() if message.get('wav') or message.get('ack') else None
+        log.info('send %s (%s bytes of wav)%s', message.get('type'), len(message.get('wav') or ''),
+                 ' voice=' + voice if voice else '')
+        self.out.put({**message, 'voice': voice} if voice else message)
 
     def _write_loop(self):
         while True:
@@ -3510,7 +3580,8 @@ class EngineServer:
                 log.info('mic received frames=%d bytes=%d', self.mic_frames, self.mic_bytes)
             self.engine.feed_mic(pcm)
         elif kind == 'playing':
-            self.engine.set_playing(bool(message.get('playing')), pause=bool(message.get('pause')))
+            self.engine.set_playing(bool(message.get('playing')), pause=bool(message.get('pause')),
+                                    voice=message.get('voice'))
         elif kind == 'text':
             self.engine.submit_text(message.get('text', ''))
         elif kind == 'session':
@@ -3767,6 +3838,8 @@ def main():
                      'mtp_k': getattr(session, 'mtp_k', None),
                      'mtp_fallback_reason': getattr(session, 'mtp_fallback_reason', None),
                      'sample_rate': SR}
+    VOICE_LOG.directory = root / '.runtime' / 'voice-log'
+    VOICE_LOG.start()
     server = EngineServer(engine, hello, host, port)
     try:
         server.serve_forever()

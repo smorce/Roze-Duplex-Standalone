@@ -281,6 +281,15 @@ ffmpeg が読める音声ファイルを 16kHz mono Int16LE に変換し、壁�
 python -m tools.magnitude_gate --scenario all --dir ~/env2/work/aituber-fullduplex/waves/s1
 ```
 
+### ターン間の間と割り込みの集計
+
+engine のログから、返答までの間・次の発話までの間・割り込みの成否を集計します（読むだけで、GPU 不要）。
+ログの残し方と表の見方は [docs/turn-gaps.md](docs/turn-gaps.md) を参照してください。
+
+```bash
+python3 tools/turn_gaps.py ~/roze-logs/*.log
+```
+
 ## 画像・波形・口パク
 
 元の画像は変更せず `web/assets/` へコピーしています。待機画像と全身口パク画像を同じ領域に

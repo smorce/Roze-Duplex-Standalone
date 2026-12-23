@@ -66,6 +66,7 @@ class StandaloneHub:
         self.pending = deque()
         self.audio = {}
         self.pauses = {}            # ident → 末尾に足した無音の秒数（無音があるものだけ）
+        self.voice_ids = {}         # ident → engine が付けた音声の id
         self.voice = 'waiting'      # いまの文節の声: waiting（準備中）/ sounding / over（足した無音）
         self.current = None
         self.current_generation = 0
@@ -166,6 +167,8 @@ class StandaloneHub:
         self.audio[ident] = wav
         if clause.get('pause_s'):
             self.pauses[ident] = clause['pause_s']
+        if clause.get('voice'):
+            self.voice_ids[ident] = clause['voice']
         self.pending.append(ident)
         self._update_playing()
         await self.set_speech_status(ident, 'waiting', generation, text=text)
@@ -179,17 +182,22 @@ class StandaloneHub:
         """
         remains = bool(self.pending) or (self.current is not None and self.voice == 'waiting')
         if self.voice == 'sounding':
-            self.runtime.set_playing(True)
+            voice = self.voice_ids.get(self.current)
+            self.runtime.set_playing(True, **({'voice': voice} if voice else {}))
         elif remains and self.player is not None and self.ready:
             self.runtime.set_playing(True, pause=True)
         else:
             self.runtime.set_playing(False)
 
-    def _voice_over(self):
-        """いまの文節の声が終わった。残りがあっても、engine には文節の区切りとして一度 False を送る。"""
+    def _voice_over(self, ended=None):
+        """いまの文節の声が終わった。残りがあっても、engine には文節の区切りとして一度 False を送る。
+
+        ended は、ブラウザから終わりの通知が届いた音声の id。切断やクリアなど、通知なしに
+        止まったときは付けない。engine は id が付いたときだけ、声の終わりの時刻を記録する。
+        """
         if self.voice != 'over':
             self.voice = 'over'
-            self.runtime.set_playing(False)
+            self.runtime.set_playing(False, **({'voice': ended} if ended else {}))
         self._update_playing()
 
     async def clear_playback(self, *, reset_chat):
@@ -198,6 +206,7 @@ class StandaloneHub:
         self.pending.clear()
         self.audio.clear()
         self.pauses.clear()
+        self.voice_ids.clear()
         self.voice = 'waiting'
         self.speech_states.clear()
         self.current = None
@@ -221,7 +230,8 @@ class StandaloneHub:
         if generation != self.generation:
             return      # 通知の間に「クリア」された。この相づちも古い世代のもの。
         if ack and ack.get('text') and ack.get('wav_bytes'):
-            await self.enqueue({'spoken': ack['text'], 'wav_bytes': ack['wav_bytes']})
+            await self.enqueue({'spoken': ack['text'], 'wav_bytes': ack['wav_bytes'],
+                                'voice': ack.get('voice')})
         log.info('Standalone interrupt: generation %d', self.generation)
 
     async def user_clear(self):
@@ -273,7 +283,7 @@ class StandaloneHub:
         if ident is None or event.get('id') != ident or event.get('generation') != generation:
             return None
         if kind == 'voice_ended':
-            self._voice_over()
+            self._voice_over(self.voice_ids.get(ident))
             return None
         phases = {
             'started': 'playing',
@@ -291,8 +301,9 @@ class StandaloneHub:
         elif finished:
             self.audio.pop(ident, None)
             self.pauses.pop(ident, None)
+            voice = self.voice_ids.pop(ident, None)
             self.current = None
-            self._voice_over()
+            self._voice_over(voice if kind == 'ended' else None)
 
         async def follow_up():
             details = {'message': event.get('message') or 'Speech playback failed'} if kind == 'failed' else {}
@@ -361,6 +372,7 @@ class StandaloneHub:
             self.current = None
             self.audio.pop(ident, None)
             self.pauses.pop(ident, None)
+            self.voice_ids.pop(ident, None)
             self.speech_states.pop(ident, None)
         self.voice = 'waiting'
         self.runtime.set_playing(False)
