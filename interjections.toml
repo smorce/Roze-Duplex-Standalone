@@ -8,7 +8,7 @@
 # kinds: 使う語尾。question = 末尾に「？」がある / exclaim = 「！」があり「？」は無い / plain = どちらも無い
 #        疑問形は意味が変わるので別の項目にする。どの項目にも合わない語尾は、その場で合成する。
 #
-# いまの use は試聴前の仮の値（n1〜n3）。
+# use は 2026-12-23 の試聴で採用した候補。空の語はその場で合成する。
 
 [[entry]]
 name = "ふふっ"
@@ -16,7 +16,7 @@ words = ["ふふっ", "ふふ", "ふふふ", "ふふふっ", "うふふ", "う�
 kinds = ["plain", "exclaim"]
 text = "ふふっ。"
 tag = "[soft breathy giggle]"
-use = ["n1", "n2", "n3"]
+use = ["t2"]
 
 [[entry]]
 name = "えっ"
@@ -24,7 +24,7 @@ words = ["えっ", "えぇっ", "ええっ"]
 kinds = ["question"]
 text = "えっ!?"
 tag = "[surprised gasp]"
-use = ["n1", "n2", "n3"]
+use = ["t2"]
 
 [[entry]]
 name = "あっ"
@@ -32,7 +32,7 @@ words = ["あっ"]
 kinds = ["plain", "exclaim"]
 text = "あっ!"
 tag = "[surprised, sudden realization]"
-use = ["n1", "n2", "n3"]
+use = ["t2"]
 
 [[entry]]
 name = "はぁ"
@@ -40,7 +40,7 @@ words = ["はぁ", "はあ", "はぁー", "はぁっ"]
 kinds = ["plain"]
 text = "はぁ…。"
 tag = "[tired sigh]"
-use = ["n1", "n2", "n3"]
+use = []
 
 [[entry]]
 name = "はぁ？"
@@ -48,7 +48,7 @@ words = ["はぁ", "はあ", "はぁっ"]
 kinds = ["question"]
 text = "はぁ!?"
 tag = "[annoyed, disbelief]"
-use = ["n1", "n2", "n3"]
+use = []
 
 [[entry]]
 name = "ん？"
@@ -56,7 +56,7 @@ words = ["ん", "んっ", "んん"]
 kinds = ["question"]
 text = "ん？"
 tag = "[curious, questioning hum]"
-use = ["n1", "n2", "n3"]
+use = ["t1"]
 
 [[entry]]
 name = "うん"
@@ -64,7 +64,7 @@ words = ["うん", "うんっ"]
 kinds = ["plain"]
 text = "うん。"
 tag = "[soft, agreeing]"
-use = ["n1", "n2", "n3"]
+use = ["t1"]
 
 [[entry]]
 name = "へぇ"
@@ -72,7 +72,7 @@ words = ["へぇ", "へえ", "へー", "へぇー", "へぇっ"]
 kinds = ["plain", "exclaim"]
 text = "へぇ。"
 tag = "[impressed, curious]"
-use = ["n1", "n2", "n3"]
+use = []
 
 [[entry]]
 name = "ふんっ"
@@ -80,7 +80,7 @@ words = ["ふん", "ふんっ"]
 kinds = ["plain", "exclaim"]
 text = "ふんっ!"
 tag = "[huffy, pouting snort]"
-use = ["n1", "n2", "n3"]
+use = []
 
 [[entry]]
 name = "わっ"
@@ -88,7 +88,7 @@ words = ["わっ", "わぁ", "わあ", "わぁっ", "わーっ"]
 kinds = ["plain", "exclaim"]
 text = "わっ!"
 tag = "[startled gasp]"
-use = ["n1", "n2", "n3"]
+use = ["t1"]
 
 [[entry]]
 name = "えっ！"
@@ -96,7 +96,7 @@ words = ["えっ", "えぇっ", "ええっ"]
 kinds = ["plain", "exclaim"]
 text = "えっ!"
 tag = "[surprised gasp]"
-use = ["n1", "n2", "n3"]
+use = ["t1"]
 
 [[entry]]
 name = "へぇ？"
@@ -104,4 +104,4 @@ words = ["へぇ", "へえ", "へー", "へぇー", "へぇっ"]
 kinds = ["question"]
 text = "へぇ？"
 tag = "[curious, questioning]"
-use = ["n1", "n2", "n3"]
+use = []
