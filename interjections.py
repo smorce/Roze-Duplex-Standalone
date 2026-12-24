@@ -89,6 +89,11 @@ class InterjectionBank:
     def add(self, entry, candidate, wav):
         self.wavs.setdefault(entry.name, []).append((candidate, wav))
 
+    def ready(self, spoken):
+        """take で返せる音声があるか。"""
+        entry = self.find(spoken)
+        return bool(entry and self.wavs.get(entry.name))
+
     def take(self, spoken):
         """該当する感嘆語の (名前, 候補 id, wav)。順番に使い、無ければ None。"""
         entry = self.find(spoken)

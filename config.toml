@@ -25,6 +25,9 @@ first_clause_max_tokens = 32
 # 発話が続いたら下書きだけ捨てる。確定の時期（grace_chunks）は変わらない。Magnitude live_kv のみ。
 turn_draft_enabled = true
 max_tokens = 48
+# 返答の 2 つ目以降の文節は、この文字数になるまでまとめて 1 回で合成する（短く刻むと機械的に
+# 聞こえるため）。最初の文節は即座に合成する。0 で従来どおり文節ごと。
+reply_batch_chars = 30
 
 # bnb-4bit target + 通常 assistant の MTP（S7 の k=2 + prime）。
 mtp_enabled = true

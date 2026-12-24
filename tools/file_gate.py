@@ -67,6 +67,20 @@ async def wait_for_session(base, timeout=20):
 
 async def player(base, recorder, stop, speed):
     uri = base.replace('http', 'ws') + '/ws'
+    playing = None
+
+    async def play(ws, message):
+        ident = message['id']
+        audio = await asyncio.to_thread(http_bytes, base, message['url'])
+        with wave.open(io.BytesIO(audio)) as wav:
+            duration = wav.getnframes() / wav.getframerate()
+        recorder.audio[ident] = {'bytes': len(audio), 'seconds': round(duration, 3)}
+        recorder.add('utterance', id=ident, audio_s=round(duration, 3))
+        await ws.send(json.dumps({'type': 'started', 'id': ident, 'generation': message['generation']}))
+        await asyncio.sleep(duration / speed)
+        await ws.send(json.dumps({'type': 'ended', 'id': ident, 'generation': message['generation']}))
+        recorder.add('ended', id=ident)
+
     async with websockets.connect(uri, origin=base) as ws:
         hello = json.loads(await ws.recv())
         recorder.add('hello', owner=hello.get('owner'))
@@ -86,18 +100,11 @@ async def player(base, recorder, stop, speed):
                     recorder.add('role', owner=True)
                     await ws.send(json.dumps({'type': 'ready', 'ready': True}))
             elif kind == 'clear':
+                if playing is not None:
+                    playing.cancel()        # ブラウザと同じく、鳴っている音声をその場で止める
                 recorder.add('clear', generation=message.get('generation'))
             elif kind == 'utterance':
-                ident = message['id']
-                audio = await asyncio.to_thread(http_bytes, base, message['url'])
-                with wave.open(io.BytesIO(audio)) as wav:
-                    duration = wav.getnframes() / wav.getframerate()
-                recorder.audio[ident] = {'bytes': len(audio), 'seconds': round(duration, 3)}
-                recorder.add('utterance', id=ident, audio_s=round(duration, 3))
-                await ws.send(json.dumps({'type': 'started', 'id': ident, 'generation': message['generation']}))
-                await asyncio.sleep(duration / speed)
-                await ws.send(json.dumps({'type': 'ended', 'id': ident, 'generation': message['generation']}))
-                recorder.add('ended', id=ident)
+                playing = asyncio.create_task(play(ws, message))
 
 
 async def stream_mic(base, pcm, recorder, speed):

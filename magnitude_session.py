@@ -749,6 +749,28 @@ class MagnitudeSession:
         self._round_stopped = True
         self._queue = []
 
+    def upcoming(self):
+        """届いているが、まだ文節処理へ渡していない続き。状態は変えない。
+
+        戻りは ([(spoken, tagged)], 返答の終わりまで届いているか)。文節の切れ目は、
+        token を 1 つずつ渡す _accept と必ず同じになるよう、同じ順に同じ規則で分ける。
+        """
+        helper = _shared()
+        with self._state:
+            limit = max(0, self.max_tokens - self._generated)
+            tokens, buf = self._queue[:limit], self.clause_buf
+            ended = self._round_stopped or len(self._queue) >= limit
+        clauses = []
+        for token in tokens:
+            found, buf = helper.split_clauses(
+                buf + self.tok.decode([token], skip_special_tokens=True), hold=self.hold_clause)
+            clauses += found
+        if ended and buf.strip():
+            clauses.append(buf.strip())
+        spoken = [(helper.strip_tags(clause, self.gestures), clause) for clause in clauses]
+        return [item for item in spoken if item[0].strip() and not (
+            self.correction_mode and not helper.is_substantive(item[0]))], ended
+
     def _emit(self, clause):
         helper = _shared()
         if not helper.strip_tags(clause, self.gestures).strip():

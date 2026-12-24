@@ -163,6 +163,12 @@ def split_clauses(text, flush=False, hold=None):
     return clauses, rest
 
 
+def join_clauses(clauses):
+    """文節をつないで 1 回の合成にする。改行で区切れた文節は、句点で区切りを残す。"""
+    return ''.join(text if text[-1:] in '。、！？!?…' else text + '。' for text in clauses[:-1]) \
+        + ''.join(clauses[-1:])
+
+
 def summarize_turn(turn, width=40):
     """古いターンを、キャッシュに載せられる短いテキストへ畳む（抽出要約）。"""
     user = (turn.get('user') or '（音声）').replace('\n', ' ')[:width]
@@ -826,11 +832,20 @@ class ClauseSynthesizer:
         if active is not None:
             self._send({'type': 'cancel', 'id': active})
 
+    def has_clip(self, spoken):
+        """事前生成した感嘆語をそのまま使う文節か。"""
+        return self.interjections is not None and self.interjections.ready(spoken)
+
     @property
     def busy(self):
         """合成中・合成待ちの文節があるか。"""
         with self.lock:
             return bool(self.jobs)
+
+    def waiting(self, serials):
+        """指定した番号のうち、まだ送り出していない（取り消しも失敗もしていない）ものがあるか。"""
+        with self.lock:
+            return any('c%d_%d' % (serial, self.epoch) in self.jobs for serial in serials)
 
     def cancel_jobs(self, serials):
         """指定した番号の合成だけを取り消す（ほかの文節は残す）。"""
@@ -1484,7 +1499,7 @@ class DuplexEngine:
                  provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None,
                  first_clause_max_tokens=10, turn_draft_enabled=True,
                  pre_ack_enabled=False, pre_ack_min_chunks=4, pre_ack_every=2,
-                 pre_ack_margin_s=0.35):
+                 pre_ack_margin_s=0.35, reply_batch_chars=0):
         self.atd = atd
         self.session = session
         self.synth = synth
@@ -1515,6 +1530,11 @@ class DuplexEngine:
         self.turn_drafts = 0
         self.turn_drafts_used = 0
         self.trace = LatencyTrace()
+        # 返答の 2 つ目以降の文節は、この文字数までまとめて合成する（0 なら文節ごと）。
+        self.reply_batch_chars = reply_batch_chars
+        self.audio_lock = threading.Lock()
+        self._clear_reply_audio()
+        self._clear_reply_batch()
         self.idle_after_reply = False
         self.mic_gate = mic_gate_while_playing
         self.rollback_limit = rollback_limit
@@ -1635,6 +1655,7 @@ class DuplexEngine:
         self.spec_pauses = {}
         self.next_token_at = None
         self._clear_turn_draft()
+        self._clear_reply_audio()
         self.idle_after_reply = False
         self.policy.reset()
         self.end_audit.reset()
@@ -1653,6 +1674,7 @@ class DuplexEngine:
         playing = bool(playing)
         was_playing = self.playing
         was_voice = was_playing and not self.playing_pause
+        was_preparing = was_playing and self.playing_pause
         self.playing = playing
         self.playing_pause = playing and bool(pause)
         sounding = playing and not self.playing_pause
@@ -1668,24 +1690,41 @@ class DuplexEngine:
         if playing:
             # 生成完了より再生開始が遅れても、ここまで generation_done を保持する。
             self.playback_pending = False
+        if sounding and not was_voice:
+            with self.audio_lock:
+                self.audio_unheard = max(0, self.audio_unheard - 1)
+        elif was_preparing and not playing and not self._ack_clearing():
+            with self.audio_lock:       # 鳴り始める前に、再生が失敗するか取り消された
+                self.audio_unheard = max(0, self.audio_unheard - 1)
         if playing and self.ack_playing and not self.ack_started:
             self.ack_started = True
         if was_playing and not playing and self.ack_playing:
             # 相づちの再生が終わった。ただし clear(False)→ack(True) の False では止めない。
-            if self.ack_started or time.monotonic() - self.ack_since > 0.35:
+            if not self._ack_clearing():
                 self.ack_playing = False
         if not self.playing and self.generation_done and (was_playing or not self.playback_pending):
-            self.generation_done = False
-            self.mode = 'idle'
-            self.idle_after_reply = True
-            self.tick_buf = b''
-            self.interjection_buf = b''
-            self.collecting = False
-            self.correction_buf = b''
-            self.correction_pending = b''
-            self.provisional = False
-            self.draft_active = False
-            self.next_token_at = None
+            self._close_reply()
+        if was_playing and not playing:
+            self._finish_heard_reply()
+
+    def _ack_clearing(self):
+        """相づちを送った直後の、割り込みの clear による停止を待っている間か。"""
+        return (self.ack_playing and not self.ack_started
+                and time.monotonic() - self.ack_since <= 0.35)
+
+    def _close_reply(self):
+        """生成も再生も終わった。次の発話を通常のターンとして待つ。"""
+        self.generation_done = False
+        self.mode = 'idle'
+        self.idle_after_reply = True
+        self.tick_buf = b''
+        self.interjection_buf = b''
+        self.collecting = False
+        self.correction_buf = b''
+        self.correction_pending = b''
+        self.provisional = False
+        self.draft_active = False
+        self.next_token_at = None
 
     def _reply_remains(self):
         """生成が先に終わって文節の切れ目で idle になったが、まだ鳴る文節があるか。"""
@@ -1723,6 +1762,7 @@ class DuplexEngine:
         text = str(text or '').strip()
         if not text or len(text) > 4000:
             return False
+        self._finish_heard_reply()
         if self.playing or self.mode != 'idle' or self._reply_remains():
             self.synth.cancel()     # 通知より先。取り消す音声が通知の後ろへ回らない。
             self.send({'type': 'interrupt', 'reason': 'text_input'})
@@ -1757,6 +1797,8 @@ class DuplexEngine:
     def _step_atd(self, step):
         result = self.atd.step(step, playing=self.playing)
         event = getattr(result, 'decoded_token', None)
+        # 終端の到着や再生の終わりを pump より先に知ることがある。発話の扱いを決める前に確かめる。
+        self._finish_heard_reply()
         if self.generation_done and event in (TAKEN, RESUMED, END, EAGER):
             # 返答は出し終えたが、音声が鳴っている／再生待ちの間の発話。
             # 短い返答では playing=True より生成完了が先になるため、両方を同じ割り込みとして扱う。
@@ -1868,6 +1910,8 @@ class DuplexEngine:
             return
         self.ack_playing = False
         self.send({'type': 'interrupt', 'reason': 'ack_interrupt'})
+        with self.audio_lock:
+            self.audio_unheard = 0      # ブラウザは再生待ちをすべて捨てる。準備中の相づちも鳴らない。
 
     def _feed_gemma(self):
         tick_bytes = self.tick_samples * 2
@@ -1917,6 +1961,7 @@ class DuplexEngine:
         log.info('turn draft dropped (%s); audio kept', reason)
 
     def _clear_turn_draft(self):
+        self._clear_reply_batch()
         self.turn_draft = False
         self.turn_draft_wait = None
         self.burst_max = 0
@@ -1929,6 +1974,9 @@ class DuplexEngine:
     def synthesize_draft(self, item):
         """下書きの文節を先に合成しておく（確定するまで送らない）。"""
         self._first_clause_ready()
+        if self._hold_clause(item['spoken'], item['text']):
+            item['serial'], item['held'] = None, True
+            return
         with self.draft_lock:
             item['serial'] = self.synth.commit(item['spoken'], item['text'], speculative='draft')
             if item['serial'] is not None:
@@ -1945,6 +1993,8 @@ class DuplexEngine:
             self.spec_pauses[message.get('text', '')] = message.get('pause_s', 0.0)
         else:
             self.trace.mark('tts_done', job=trace_job)
+            self._note_audio(message.get('audio_s', 0.0))
+            self.playback_pending = True
             deliver(message)
             self.trace.mark('audio_sent', job=trace_job)
 
@@ -1974,6 +2024,8 @@ class DuplexEngine:
                 self._send_draft_audio(message)
 
     def _send_draft_audio(self, message):
+        self._note_audio(message.get('audio_s', 0.0))
+        self.playback_pending = True
         self.send(message)
         self.trace.mark('audio_sent')
 
@@ -1992,6 +2044,133 @@ class DuplexEngine:
         self.tick_buf += b'\x00' * (-len(self.tick_buf) % tick_bytes)
         self._feed_gemma()
         return False
+
+    # ---- 2 つ目以降の文節をまとめて合成する ----
+
+    def _clear_reply_batch(self):
+        """返答が変わる、または打ち切られた。まだ合成していない文節を捨てる。"""
+        self.reply_started = False  # 最初の文節を合成へ渡したか
+        self.batch_held = []        # 表示済みで、まだ合成していない文節 [(spoken, tagged)]
+        self.batch_ahead = collections.deque()  # 先読みで合成へ渡した、まだ表示していない文節
+        self.audio_until = 0.0      # 送った音声が鳴り終わる見込みの時刻
+
+    def _clear_reply_audio(self, unheard=0):
+        self.reply_jobs = []        # この返答のために合成へ渡した番号
+        with self.audio_lock:
+            self.audio_unheard = unheard    # 送ったが、まだ鳴り始めていない音声の数
+
+    def _note_audio(self, seconds):
+        self.audio_until = max(self.audio_until, time.monotonic()) + seconds
+        with self.audio_lock:
+            self.audio_unheard += 1
+
+    def _commit_reply(self, spoken, tagged):
+        """返答の音声を合成へ渡す。再生待ちになるのは、表示ではなくここ。"""
+        if PUNCT_ONLY.match(spoken):
+            self._first_clause_ready()      # 記号だけの文節は合成しない。鳴る音声も増えない。
+            return
+        self.note_reply_playback()
+        self.reply_jobs.append(self.synth.commit(spoken, tagged))
+
+    def _reply_synthesizing(self):
+        waiting = getattr(self.synth, 'waiting', None)
+        return waiting is not None and waiting([job for job in self.reply_jobs if job is not None])
+
+    def _audio_remains(self):
+        """この返答で、これから鳴る音声か、鳴っている音声があるか。"""
+        # 送り出しは「数えてから、合成中を外す」順なので、合成中を先に見る（逆だと見落とす）。
+        if self.playing or self._reply_synthesizing() or self.audio_unheard:
+            return True
+        if self.playback_pending and hasattr(self.synth, 'waiting'):
+            self.playback_pending = False   # 合成に失敗したなど、待っていた音声はもう鳴らない
+        return self.playback_pending
+
+    def _finish_heard_reply(self):
+        """生成の終端が届き、鳴る音声がすべて終わっていたら、返答を閉じる。
+
+        表示のペースや次の pump を待つと、聞き終えた後の発話が返答への割り込みになってしまう。
+        文節の表示・再生の終わり・終端の到着は、どの順でもよい。
+        """
+        if self.mode != 'model' or self.collecting or self.turn_draft or self._audio_remains():
+            return
+        if self.generation_done:
+            self._close_reply()
+            return
+        upcoming = getattr(self.session, 'upcoming', None)
+        if upcoming is None or not self.session.generating or self.batch_held:
+            return
+        ahead, ended = upcoming()
+        spoken = [clause for clause in ahead if not PUNCT_ONLY.match(clause[0])]
+        if not ended or len(spoken) > len(self.batch_ahead):
+            return      # まだ合成していない続きがある
+        while self.session.generate_one():
+            pass
+        self._generate(0)
+
+    def on_reply_clause(self, spoken, tagged):
+        """返答の文節が確定した。表示はその場で行い、合成は最初の文節だけ即座に始める。"""
+        if self.batch_ahead and self.batch_ahead[0] == (spoken, tagged):
+            self.batch_ahead.popleft()          # 先読みで合成済み
+        elif not self._hold_clause(spoken, tagged):
+            self._commit_reply(spoken, tagged)
+        self.chat_reply_clause(spoken)
+
+    def _hold_clause(self, spoken, tagged):
+        """まとめる対象なら溜めて True。最初の文節と、記号だけの文節（合成しない）は False。"""
+        if self.reply_batch_chars <= 0 or PUNCT_ONLY.match(spoken):
+            return False
+        if not self.reply_started:
+            self.reply_started = True
+            return False
+        self.batch_held.append((spoken, tagged))
+        return True
+
+    def _batch_reply(self, final=False):
+        """溜めた文節と、届いている続きから、合成する単位を作って渡す。
+
+        生成（表示・割り込みの判定）は実時間のペースのまま、合成だけ先の文まで見る。
+        final は返答の終わり。残りを必ず渡す。
+        """
+        if not self.reply_started or self.turn_draft:
+            return
+        ahead, ended = [], final
+        upcoming = getattr(self.session, 'upcoming', None)
+        if upcoming is not None and not final:
+            ahead, ended = upcoming()
+            ahead = [clause for clause in ahead if not PUNCT_ONLY.match(clause[0])]
+            ahead = ahead[len(self.batch_ahead):]
+        while self.batch_held or ahead:
+            clauses = self.batch_held + ahead
+            count = self._batch_size(clauses, ended)
+            if not count:
+                return
+            taken = max(0, count - len(self.batch_held))
+            self.batch_held = self.batch_held[count:]
+            self.batch_ahead.extend(ahead[:taken])
+            ahead = ahead[taken:]
+            spoken = join_clauses([clause[0] for clause in clauses[:count]])
+            self._commit_reply(spoken, ''.join(clause[1] for clause in clauses[:count]))
+            log.info('reply batch: %d clauses, %d chars', count, len(spoken))
+
+    def _batch_size(self, clauses, ended):
+        """先頭からいくつの文節を 1 回で合成するか。まだ待つなら 0。"""
+        has_clip = getattr(self.synth, 'has_clip', lambda spoken: False)
+        total = sum(len(spoken) for spoken, _ in clauses)
+        chars = 0
+        for index, (spoken, _) in enumerate(clauses):
+            if has_clip(spoken):
+                return index or 1       # 事前生成の感嘆語は、前後とまとめない
+            chars += len(spoken)
+            # 後ろに短い切れ端だけを残さないよう、続きも十分に見えてから切る。
+            if chars >= self.reply_batch_chars and total - chars >= self.reply_batch_chars / 2:
+                return index + 1
+        if ended:
+            return len(clauses)
+        # 続きを待つと声が途切れるなら、短くても渡す（合成の見込み + 余裕）。
+        lead = 0.45 + 0.005 * chars
+        dry = (not getattr(self.synth, 'busy', False)
+               and time.monotonic() >= self.audio_until - lead)
+        return len(clauses) if dry else 0
 
     # ---- 最初の文節までの生成 ----
 
@@ -2045,6 +2224,8 @@ class DuplexEngine:
         self.pre_acks += 1
         self.pre_ack_seq += 1
         self.trace.mark('ack_sent')
+        with self.audio_lock:
+            self.audio_unheard += 1
         self.send({'type': 'clause', 'seq': 'pre_ack_%d' % self.pre_ack_seq, 'text': text,
                    'spoken': text, 'pre_ack': True,
                    'wav': base64.b64encode(wav).decode('ascii')})
@@ -2061,6 +2242,7 @@ class DuplexEngine:
         self.user_chat = self._open_chat('turn', self.chat_turn, self.chat_reply + 1)
         self._start_asr_turn(self.user_chat)
         self._clear_turn_draft()
+        self._clear_reply_audio()
         self.trace.start('voice')
         self.idle_after_reply = False
         self.correction_chat = None
@@ -2108,11 +2290,13 @@ class DuplexEngine:
             self.turn_drafts_used += 1
             log.info('turn draft committed (%d clauses ready)', len(clauses))
             for clause in clauses:
-                if clause['serial'] is None:
+                if clause['serial'] is None and not clause.get('held'):
                     continue
                 self.playback_pending = True
                 self.chat_reply_clause(clause['spoken'])
-                self._release_draft(clause['serial'])
+                if clause['serial'] is not None:
+                    self.reply_jobs.append(clause['serial'])
+                    self._release_draft(clause['serial'])
             self._run_burst()
         else:
             # 最初の文節は待ち時間になるので、区切りが出るまで続けて生成する。
@@ -2131,6 +2315,7 @@ class DuplexEngine:
         self.synth.cancel()
         self.send(message)
         self._clear_turn_draft()
+        self._clear_reply_audio(unheard=int(ack is not None))
         self.trace.start('correction')
         self.playback_pending = False
         self.spec_wavs.clear()
@@ -2360,16 +2545,18 @@ class DuplexEngine:
     def _emit_kept(self, clause):
         """影響が無いと判定した文節を、合成済みの WAV ごと再利用する。"""
         self.note_reply_playback()
+        self.reply_started = True
         self.chat_reply_clause(clause['spoken'])
         wav = self.spec_wavs.pop(clause['text'], None)
         if wav is not None:
             self.direct_seq += 1
+            self._note_audio(_wav_seconds(wav))
             self.send({'type': 'clause', 'seq': self.direct_seq, 'text': clause['text'],
                        'spoken': clause['spoken'], 'kept': True,
                        'pause_s': self.spec_pauses.pop(clause['text'], 0.0),
                        'wav': base64.b64encode(wav).decode('ascii')})
         else:
-            self.synth.commit(clause['spoken'], clause['text'])
+            self.reply_jobs.append(self.synth.commit(clause['spoken'], clause['text']))
 
     def _generate(self, budget):
         for _ in range(max(0, budget)):
@@ -2384,6 +2571,8 @@ class DuplexEngine:
                 self.next_token_at = None
             else:
                 self._settle_generation()
+        elif self.mode == 'model' and not self.collecting:
+            self._batch_reply()
 
     def pump(self):
         """マイクの到着と切り離して、返答の生成を実時間で進める（EngineServer が定期実行）。"""
@@ -2404,6 +2593,11 @@ class DuplexEngine:
             # 続きは確定後に実時間ペースで作る。先に作り切ると、返答中の割り込みを
             # 訂正として扱えず、外れたときに捨てる合成も増える。
             return 0
+        if not self.collecting:
+            self._batch_reply()
+            self._finish_heard_reply()
+            if not self.session.generating:
+                return 0
         if self.next_token_at is None:
             self.next_token_at = now + interval
             return 0
@@ -2507,6 +2701,10 @@ class DuplexEngine:
         return self._chat('assistant', spoken, 'reply', self.chat_turn, self.chat_reply)
 
     def _settle_generation(self):
+        self._batch_reply(final=True)
+        if self._reply_synthesizing():
+            # 先読みの合成中に前の文節が鳴ると、再生待ちは一度解ける。まだ鳴る音声があるので戻す。
+            self.playback_pending = True
         turn, reply = self.chat_turn, self.chat_reply
         cell = self._current_user_chat()
         # 訂正発話は先に「あなた（訂正）」として出している。同じ音声を二重に出さない。
@@ -3722,11 +3920,9 @@ def main():
 
     def on_clause(text):
         spoken = strip_tags(text, session.gestures)
-        engine.note_reply_playback()
-        synth.commit(spoken, text)
         log.info('reply clause committed: %r', spoken[:80])
-        # 操作画面のチャット欄へ、読み上げる文節をそのまま 1 行ずつ出す。
-        engine.chat_reply_clause(spoken)
+        # 操作画面のチャット欄へは、合成の単位と関係なく文節をそのまま 1 行ずつ出す。
+        engine.on_reply_clause(spoken, text)
 
     def on_spec_clause(item):
         # ドラフトの文節は、合成だけ先に済ませて WAV を保持する（まだ表に出さない）。
@@ -3806,7 +4002,8 @@ def main():
                           turn_draft_enabled=bool(config.get('turn_draft_enabled', True)),
                           pre_ack_enabled=pre_ack_enabled,
                           pre_ack_min_chunks=int(config.get('pre_ack_min_chunks', 4)),
-                          pre_ack_every=int(config.get('pre_ack_every', 2)))
+                          pre_ack_every=int(config.get('pre_ack_every', 2)),
+                          reply_batch_chars=int(config.get('reply_batch_chars', 30)))
     if asr_streaming and transcriber is not None:
         transcriber.on_partial = engine.on_asr_partial
 
