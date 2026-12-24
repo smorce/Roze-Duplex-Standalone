@@ -169,6 +169,38 @@ def join_clauses(clauses):
         + ''.join(clauses[-1:])
 
 
+# 文節の切れ目がない長文を分ける位置。(直前の文字, 直後の文字) の並びで、上ほど自然。
+SPLIT_POINTS = (
+    re.compile(r'(?<=[。、！？!?…，；：;」』）)\n])|(?<=[,.:] )'),
+    re.compile(r'(?<=[\s・])|(?<=[はがをにでともてへ])(?=[^ぁ-ゖー])'),
+    re.compile(r'(?<=[ぁ-ゖ])(?=[^ぁ-ゖー])'),
+)
+NO_SPLIT_BEFORE = re.compile(r'[\s。、！？!?…，；：;」』）),.:・ーぁぃぅぇぉっゃゅょァィゥェォッャュョ]')
+
+
+def split_long(text, limit):
+    """limit 文字を超える文を、どれも limit 以内になるよう分ける。つなぐと元の文に戻る。
+
+    ほぼ等分になる位置の近くで、語の途中を避けて切る。切れ目がまったくなければ等分する。
+    """
+    pieces = []
+    while len(text) > limit:
+        # 切る位置を選べるよう、1 つあたり 15% の余裕を残した数に分ける。
+        count = math.ceil(len(text) / max(1, limit * 0.85))
+        target = len(text) / count
+        low = max(1, len(text) - (count - 1) * limit, target / 2)
+        near = [[m.start() for m in point.finditer(text)
+                 if low <= m.start() <= limit and m.start() < len(text)
+                 and not NO_SPLIT_BEFORE.match(text, m.start())]
+                for point in SPLIT_POINTS]
+        near = [[i for i in found if abs(i - target) <= limit / 4] for found in near] + near
+        cuts = next((found for found in near if found), [max(1, int(target))])
+        cut = min(cuts, key=lambda i: abs(i - target))
+        pieces.append(text[:cut])
+        text = text[cut:]
+    return pieces + [text]
+
+
 def summarize_turn(turn, width=40):
     """古いターンを、キャッシュに載せられる短いテキストへ畳む（抽出要約）。"""
     user = (turn.get('user') or '（音声）').replace('\n', ' ')[:width]
@@ -1499,7 +1531,7 @@ class DuplexEngine:
                  provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None,
                  first_clause_max_tokens=10, turn_draft_enabled=True,
                  pre_ack_enabled=False, pre_ack_min_chunks=4, pre_ack_every=2,
-                 pre_ack_margin_s=0.35, reply_batch_chars=0):
+                 pre_ack_margin_s=0.35, reply_batch_chars=0, reply_whole_chars=0):
         self.atd = atd
         self.session = session
         self.synth = synth
@@ -1532,6 +1564,8 @@ class DuplexEngine:
         self.trace = LatencyTrace()
         # 返答の 2 つ目以降の文節は、この文字数までまとめて合成する（0 なら文節ごと）。
         self.reply_batch_chars = reply_batch_chars
+        # 返答まるごとを 1 回で合成する。これを超える返答だけ分ける（0 なら上の方式）。
+        self.reply_whole_chars = reply_whole_chars
         self.audio_lock = threading.Lock()
         self._clear_reply_audio()
         self._clear_reply_batch()
@@ -1974,7 +2008,8 @@ class DuplexEngine:
     def synthesize_draft(self, item):
         """下書きの文節を先に合成しておく（確定するまで送らない）。"""
         self._first_clause_ready()
-        if self._hold_clause(item['spoken'], item['text']):
+        if self._take_ahead(item['spoken'], item['text']) \
+                or self._hold_clause(item['spoken'], item['text']):
             item['serial'], item['held'] = None, True
             return
         with self.draft_lock:
@@ -2052,6 +2087,7 @@ class DuplexEngine:
         self.reply_started = False  # 最初の文節を合成へ渡したか
         self.batch_held = []        # 表示済みで、まだ合成していない文節 [(spoken, tagged)]
         self.batch_ahead = collections.deque()  # 先読みで合成へ渡した、まだ表示していない文節
+        self.batch_drafts = []      # 確定前に、まとめて合成へ渡した番号
         self.audio_until = 0.0      # 送った音声が鳴り終わる見込みの時刻
 
     def _clear_reply_audio(self, unheard=0):
@@ -2064,8 +2100,30 @@ class DuplexEngine:
         with self.audio_lock:
             self.audio_unheard += 1
 
+    @property
+    def whole_reply(self):
+        """返答まるごとを 1 回で合成するか。続きが先に届く Magnitude live_kv だけで使う。
+
+        ほかの経路は続きが実時間のペースでしか届かず、終わりを待つと初音が数秒遅れる。
+        """
+        return self.reply_whole_chars > 0 and bool(getattr(self.session, 'live_kv', False))
+
+    @property
+    def awaiting_reply(self):
+        """返答の終わりが届くのを待っていて、まだ何も合成へ渡していないか。"""
+        return (self.whole_reply and self.session.generating and not self.collecting
+                and (self.turn_draft or self.mode == 'model')
+                and not self.batch_drafts and not self.reply_jobs)
+
     def _commit_reply(self, spoken, tagged):
         """返答の音声を合成へ渡す。再生待ちになるのは、表示ではなくここ。"""
+        if self.turn_draft:
+            with self.draft_lock:       # 確定するまで送らない
+                serial = self.synth.commit(spoken, tagged, speculative='draft')
+                if serial is not None:
+                    self.draft_jobs[serial] = None
+                    self.batch_drafts.append(serial)
+            return
         if PUNCT_ONLY.match(spoken):
             self._first_clause_ready()      # 記号だけの文節は合成しない。鳴る音声も増えない。
             return
@@ -2108,16 +2166,27 @@ class DuplexEngine:
         self._generate(0)
 
     def on_reply_clause(self, spoken, tagged):
-        """返答の文節が確定した。表示はその場で行い、合成は最初の文節だけ即座に始める。"""
-        if self.batch_ahead and self.batch_ahead[0] == (spoken, tagged):
-            self.batch_ahead.popleft()          # 先読みで合成済み
-        elif not self._hold_clause(spoken, tagged):
+        """返答の文節が確定した。表示はその場で行い、合成は方式に応じて溜める。"""
+        if not self._take_ahead(spoken, tagged) and not self._hold_clause(spoken, tagged):
             self._commit_reply(spoken, tagged)
         self.chat_reply_clause(spoken)
 
+    def _take_ahead(self, spoken, tagged):
+        """先読みで合成へ渡し済みの文節なら True。"""
+        if not self.batch_ahead or self.batch_ahead[0] != (spoken, tagged):
+            return False
+        self.batch_ahead.popleft()
+        return True
+
     def _hold_clause(self, spoken, tagged):
         """まとめる対象なら溜めて True。最初の文節と、記号だけの文節（合成しない）は False。"""
-        if self.reply_batch_chars <= 0 or PUNCT_ONLY.match(spoken):
+        if PUNCT_ONLY.match(spoken):
+            return False
+        if self.whole_reply:
+            self._first_clause_ready()          # 表示のペースは、まとめない方式と同じにする
+            self.batch_held.append((spoken, tagged))
+            return True
+        if self.reply_batch_chars <= 0:
             return False
         if not self.reply_started:
             self.reply_started = True
@@ -2131,7 +2200,8 @@ class DuplexEngine:
         生成（表示・割り込みの判定）は実時間のペースのまま、合成だけ先の文まで見る。
         final は返答の終わり。残りを必ず渡す。
         """
-        if not self.reply_started or self.turn_draft:
+        whole = self.whole_reply
+        if not whole and (not self.reply_started or self.turn_draft):
             return
         ahead, ended = [], final
         upcoming = getattr(self.session, 'upcoming', None)
@@ -2141,7 +2211,7 @@ class DuplexEngine:
             ahead = ahead[len(self.batch_ahead):]
         while self.batch_held or ahead:
             clauses = self.batch_held + ahead
-            count = self._batch_size(clauses, ended)
+            count = (self._whole_size if whole else self._batch_size)(clauses, ended)
             if not count:
                 return
             taken = max(0, count - len(self.batch_held))
@@ -2149,8 +2219,40 @@ class DuplexEngine:
             self.batch_ahead.extend(ahead[:taken])
             ahead = ahead[taken:]
             spoken = join_clauses([clause[0] for clause in clauses[:count]])
-            self._commit_reply(spoken, ''.join(clause[1] for clause in clauses[:count]))
-            log.info('reply batch: %d clauses, %d chars', count, len(spoken))
+            tagged = ''.join(clause[1] for clause in clauses[:count])
+            pieces = split_long(spoken, self.reply_whole_chars) if whole else [spoken]
+            for piece in pieces:
+                self._commit_reply(piece, tagged if len(pieces) == 1 else piece)
+            log.info('reply batch: %d clauses, chars %s', count, [len(piece) for piece in pieces])
+
+    def _whole_size(self, clauses, ended):
+        """返答まるごとを渡せるなら文節の数、終わりがまだ届いていなければ 0。
+
+        上限を超える文節を含む分は、渡すときに split_long が文節の途中で分ける。
+        """
+        has_clip = getattr(self.synth, 'has_clip', lambda spoken: False)
+        for index, (spoken, _) in enumerate(clauses):
+            if has_clip(spoken):        # 事前生成の感嘆語は、前後とまとめない
+                if index == 0:
+                    return 1
+                clauses, ended = clauses[:index], True
+                break
+        limit, tail = self.reply_whole_chars, 15
+        ends = [len(join_clauses([spoken for spoken, _ in clauses[:i + 1]]))
+                for i in range(len(clauses))]
+        if ended and ends[-1] <= limit:
+            return len(clauses)
+        if not ended and ends[-1] < limit + tail:
+            return 0
+        # 長すぎる。上限までで、後ろに短い切れ端を残さない切れ目のうち、文末を優先して最も後ろ。
+        fits = [i for i, end in enumerate(ends) if end <= min(limit, ends[-1] - tail)]
+        full = [i for i in fits if ends[i] >= limit / 2 and clauses[i][0][-1:] in '。！？!?']
+        cut = (full or fits or [0])[-1]
+        if ends[cut] < tail and cut + 1 < len(clauses):
+            cut += 1        # 長い文節の前の短い文節は、単独にせず一緒に分ける
+        if ends[cut] > limit and ended and ends[-1] - ends[cut] < tail:
+            cut = len(clauses) - 1      # どのみち途中で分ける。後ろの切れ端も含める
+        return cut + 1
 
     def _batch_size(self, clauses, ended):
         """先頭からいくつの文節を 1 回で合成するか。まだ待つなら 0。"""
@@ -2297,6 +2399,10 @@ class DuplexEngine:
                 if clause['serial'] is not None:
                     self.reply_jobs.append(clause['serial'])
                     self._release_draft(clause['serial'])
+            for serial in self.batch_drafts:
+                self.playback_pending = True
+                self.reply_jobs.append(serial)
+                self._release_draft(serial)
             self._run_burst()
         else:
             # 最初の文節は待ち時間になるので、区切りが出るまで続けて生成する。
@@ -2564,6 +2670,7 @@ class DuplexEngine:
                 break
         if getattr(self.session, 'finished', False):
             if self.turn_draft:
+                self._batch_reply(final=True)
                 self.next_token_at = None   # 確定を待つ
             elif self.provisional:
                 # 確定前のドラフトが先に終わった。ここでは履歴を確定せず、end を待つ。
@@ -2592,6 +2699,8 @@ class DuplexEngine:
         if self.turn_draft:
             # 続きは確定後に実時間ペースで作る。先に作り切ると、返答中の割り込みを
             # 訂正として扱えず、外れたときに捨てる合成も増える。
+            if self.whole_reply:
+                self._batch_reply()     # 届いた続きを、表に出さないまま合成だけ始める
             return 0
         if not self.collecting:
             self._batch_reply()
@@ -3706,8 +3815,8 @@ class EngineServer:
 
     def _pump_loop(self):
         while True:
-            # 最初の文節を待つ間だけ細かく見る（token が届き次第、合成へ渡す）。
-            time.sleep(0.01 if self.engine.bursting else 0.05)
+            # 最初の音声を合成へ渡すまでの間だけ細かく見る（token が届き次第、合成へ渡す）。
+            time.sleep(0.01 if self.engine.bursting or self.engine.awaiting_reply else 0.05)
             if self.client is None:
                 continue
             with self.state:
@@ -4003,7 +4112,8 @@ def main():
                           pre_ack_enabled=pre_ack_enabled,
                           pre_ack_min_chunks=int(config.get('pre_ack_min_chunks', 4)),
                           pre_ack_every=int(config.get('pre_ack_every', 2)),
-                          reply_batch_chars=int(config.get('reply_batch_chars', 30)))
+                          reply_batch_chars=int(config.get('reply_batch_chars', 30)),
+                          reply_whole_chars=int(config.get('reply_whole_chars', 100)))
     if asr_streaming and transcriber is not None:
         transcriber.on_partial = engine.on_asr_partial
 

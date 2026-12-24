@@ -28,6 +28,9 @@ max_tokens = 48
 # 返答の 2 つ目以降の文節は、この文字数になるまでまとめて 1 回で合成する（短く刻むと機械的に
 # 聞こえるため）。最初の文節は即座に合成する。0 で従来どおり文節ごと。
 reply_batch_chars = 30
+# 返答まるごとを 1 回で合成する（文節ごとより語尾と響きが自然）。この文字数を超える返答だけ、文の
+# 切れ目で分ける（切れ目のない長い一文は、語の切れ目で分ける）。100 文字の合成は約 0.7 秒。0 で上の reply_batch_chars の方式に戻る。Magnitude live_kv のみ。
+reply_whole_chars = 100
 
 # bnb-4bit target + 通常 assistant の MTP（S7 の k=2 + prime）。
 mtp_enabled = true

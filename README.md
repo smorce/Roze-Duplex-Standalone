@@ -31,7 +31,7 @@ AITuber Full-duplex の音声会話系を、配信プラットフォームから
 - 既定は fork した **Magnitude + Gemma 4 E4B QAT**。480ms ごとの音声行を、生成中の同じ KV へ追記
 - 設定で従来の Transformers（Gemma 4 E4B-it bnb 4bit + MTP **k=2**）へ戻せる
 - テキスト入力を同じ会話履歴へ入れ、音声と共通の Gemma・TTS・口パク経路で返答
-- irodori-cpu の常駐 worker（Irodori-TTS v5 MF、Fast Decoder）で合成。最初の文節は即座に、2 つ目以降は約 30 文字ずつまとめる（`config.toml` の `reply_batch_chars`）
+- irodori-cpu の常駐 worker（Irodori-TTS v5 MF、Fast Decoder）で合成。返答まるごとを 1 回で合成し、100 文字を超えるときだけ分ける（`config.toml` の `reply_whole_chars`。0 にすると、最初の文節は即座に、2 つ目以降は `reply_batch_chars` 文字ずつの方式に戻る）
 - Haas-ja-v1.5 のストリーミング ASR で、発話中の自分の吹き出しを逐次更新
 - 聞きながらのドラフト、割り込み後の答え直し、相づち、古い会話の抽出要約への畳み込み
 - 左 2/3 の静止画・口パク・USER／ロゼの波形と文字起こし、右 1/3 の吹き出し会話
