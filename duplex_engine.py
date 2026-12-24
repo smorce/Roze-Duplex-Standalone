@@ -955,9 +955,6 @@ class ClauseSynthesizer:
 
         tag を渡すと、普段の演技タグと囲みタグの代わりにそれだけを付ける。
         """
-        # 「〜なの!!」の語尾アクセントが不自然なため、合成用テキストだけ
-        # 「〜よ!!」に寄せる（表示・履歴は変えない。2026-12-25 耳判定）。
-        text = re.sub(r"なの(?=[!！])", "よ", text)
         if tag:
             return tag + ' ' + text
         if self.wrap_tag:
@@ -3644,6 +3641,9 @@ class GemmaSession:
             self.clause_buf = ''
 
     def _emit(self, clause, ids=None):
+        # 「〜なの!!」は語尾アクセントが不自然なため、表示・音声とも
+        # 「〜よ!!」に寄せる（2026-12-25 耳判定）。
+        clause = re.sub(r"なの(?=[!！])", "よ", clause)
         if not strip_tags(clause, self.gestures).strip():
             return  # 身ぶりタグだけの文節は合成しない
         log.info('clause: %s', clause[:80])
