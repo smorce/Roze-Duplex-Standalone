@@ -955,6 +955,9 @@ class ClauseSynthesizer:
 
         tag を渡すと、普段の演技タグと囲みタグの代わりにそれだけを付ける。
         """
+        # 「〜なの!!」は語尾のアクセントが不自然になるため、合成用テキストだけ
+        # 「〜なのっ!!」に寄せる（表示・履歴は変えない。2026-12-25 耳判定）。
+        text = re.sub(r"の(?=[!！])", "のっ", text)
         if tag:
             return tag + ' ' + text
         if self.wrap_tag:
