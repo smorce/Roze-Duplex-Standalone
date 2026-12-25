@@ -37,6 +37,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from interjections import ClipCache, InterjectionBank
+from vap_shadow import open_shadow
 
 log = logging.getLogger('duplex-engine')
 
@@ -400,6 +401,7 @@ class VoiceLog:
         self.directory = None
         self.queue = queue.Queue(maxsize=1000)
         self.thread = None
+        self.shadow = None              # 送った音声を渡す VAP のシャドー記録。None なら無効
 
     def next_id(self):
         return '%s-%d' % (self.token, next(self.serial))
@@ -459,6 +461,7 @@ class EndAudit:
         self.counts = {}
         self._forget_previous()
         self.errors = 0
+        self.shadow = None      # VAP のシャドー記録（vap_shadow.py）。None なら何もしない
 
     def _forget_previous(self):
         self.prev_probs = None
@@ -485,6 +488,8 @@ class EndAudit:
                 self._close_now(rec, 'outside', chunk)
             else:
                 self.open.append(rec)
+                if self.shadow is not None:
+                    self.shadow.opened(rec)
         raw = getattr(result, 'raw_token', None)
         if raw != BG_SILENT:
             self.quiet = 0
@@ -547,6 +552,8 @@ class EndAudit:
         rec['waited'] = None if chunk is None else chunk - rec['chunk']
         rec['sh_result'], rec['sh_saved'] = shadow_result(rec, rec['shadow'])
         self.records = (self.records + [rec])[-self.keep:]
+        if self.shadow is not None:
+            self.shadow.closed(rec)
         count = self.counts.setdefault('%s/%s' % (rec['kind'], rec['event']),
                                        {'n': 0, 'resumed': 0})
         if outcome in ('unknown', 'outside'):
@@ -1531,7 +1538,8 @@ class DuplexEngine:
                  provisional_grace_chunks=2, partial_draft_after_s=1.5, asr_stream=None,
                  first_clause_max_tokens=10, turn_draft_enabled=True,
                  pre_ack_enabled=False, pre_ack_min_chunks=4, pre_ack_every=2,
-                 pre_ack_margin_s=0.35, reply_batch_chars=0, reply_whole_chars=0):
+                 pre_ack_margin_s=0.35, reply_batch_chars=0, reply_whole_chars=0,
+                 vap_shadow=None):
         self.atd = atd
         self.session = session
         self.synth = synth
@@ -1540,6 +1548,8 @@ class DuplexEngine:
         self.asr_stream = asr_stream
         self.policy = TurnPolicy(grace_chunks)
         self.end_audit = EndAudit()
+        # VAP の予測の記録（計測だけ。判断には使わない）。None なら無効。
+        self.vap_shadow = self.end_audit.shadow = vap_shadow
         self.tick_samples = tick_samples
         # 生成の速さ。日本語の音声は 4〜7 token/s 程度なので、それに合わせる。
         # マイクの到着とは切り離し、pump() を定期実行して進める（発話後にマイクが
@@ -1712,6 +1722,8 @@ class DuplexEngine:
         self.playing = playing
         self.playing_pause = playing and bool(pause)
         sounding = playing and not self.playing_pause
+        if self.vap_shadow is not None:
+            self.vap_shadow.playing(sounding, voice)
         # 声の途中で reset されると off が届かないことがある。その次の声も新しい声として数える。
         if sounding != self.voice_logged or (sounding and not was_voice):
             # tools/turn_gaps.py が、声の鳴り始めと終わりの時刻として読む。
@@ -1775,6 +1787,8 @@ class DuplexEngine:
         """マイクの PCM（16kHz mono Int16LE）を 320ms chunk と 480ms tick に流す。"""
         if not pcm:
             return
+        if self.vap_shadow is not None:
+            self.vap_shadow.mic(pcm)
         if self.mic_gate and self.playing and not self.playing_pause:
             # 回り込み対策の逃げ道（既定 off）。切っている間は ATD に届けない。
             self.echo_dropped += len(pcm)
@@ -1858,6 +1872,8 @@ class DuplexEngine:
             self.send({'type': 'turn', 'event': event, 'chunk': self.chunk,
                        'playing': self.playing, 'mode': self.mode,
                        'step_ms': round(getattr(result, 'step_ms', 0.0), 2)})
+        if self.vap_shadow is not None:
+            self.vap_shadow.judging(len(self.atd_buf) // 2)
         self.end_audit.observe(self.chunk, event, result, step,
                                'correction' if self.collecting
                                else 'turn' if self.mode == 'user' else None)
@@ -2858,6 +2874,7 @@ class DuplexEngine:
                 'turn_drafts': self.turn_drafts, 'turn_drafts_used': self.turn_drafts_used,
                 'latency_last': self.trace.last,
                 'end_audit': self.end_audit.summary(),
+                **({'vap_shadow': self.vap_shadow.stats()} if self.vap_shadow is not None else {}),
                 'kept_clauses': self.kept_clauses,
                 **(self.asr_stream.stats() if self.asr_stream is not None else {}),
                 **getattr(self.session, 'stats', lambda: {})()}
@@ -3799,6 +3816,8 @@ class EngineServer:
         voice = VOICE_LOG.next_id() if message.get('wav') or message.get('ack') else None
         log.info('send %s (%s bytes of wav)%s', message.get('type'), len(message.get('wav') or ''),
                  ' voice=' + voice if voice else '')
+        if voice and VOICE_LOG.shadow is not None:
+            VOICE_LOG.shadow.voice(voice, message.get('wav') or message['ack'].get('wav'))
         self.out.put({**message, 'voice': voice} if voice else message)
 
     def _write_loop(self):
@@ -3854,6 +3873,9 @@ class EngineServer:
                     pass
                 with self.state:
                     self.engine.reset()
+                    if VOICE_LOG.shadow is not None:
+                        # 終わりの通知はもう届かない。まだ鳴っていれば、再接続の直後に届き直す。
+                        VOICE_LOG.shadow.playing(False, None)
                 log.info('server disconnected')
 
     def _handle(self, conn):
@@ -4099,6 +4121,7 @@ def main():
                                mtp_k=int(config.get('mtp_k', 2)))
         log.info('Gemma loaded in %.1fs', time.time() - t0)
 
+    vap_shadow = open_shadow(config, resolve, root / '.runtime' / 'vap-log', VOICE_LOG.token)
     engine = DuplexEngine(atd, session, synth, lambda message: server.send(message),
                           grace_chunks=int(config.get('grace_chunks', 4)),
                           tokens_per_second=float(config.get('tokens_per_second', 6.25)),
@@ -4116,7 +4139,8 @@ def main():
                           pre_ack_min_chunks=int(config.get('pre_ack_min_chunks', 4)),
                           pre_ack_every=int(config.get('pre_ack_every', 2)),
                           reply_batch_chars=int(config.get('reply_batch_chars', 30)),
-                          reply_whole_chars=int(config.get('reply_whole_chars', 100)))
+                          reply_whole_chars=int(config.get('reply_whole_chars', 100)),
+                          vap_shadow=vap_shadow)
     if asr_streaming and transcriber is not None:
         transcriber.on_partial = engine.on_asr_partial
 
@@ -4150,6 +4174,7 @@ def main():
                      'sample_rate': SR}
     VOICE_LOG.directory = root / '.runtime' / 'voice-log'
     VOICE_LOG.start()
+    VOICE_LOG.shadow = vap_shadow
     server = EngineServer(engine, hello, host, port)
     try:
         server.serve_forever()
@@ -4159,6 +4184,8 @@ def main():
         synth.close()
         if transcriber is not None:
             transcriber.close()
+        if vap_shadow is not None:
+            vap_shadow.close()
         if sidecar is not None:
             sidecar.close()
 

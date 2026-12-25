@@ -63,6 +63,12 @@ asr_chunk_ms = 160
 asr_right_context_ms = 640
 # フィラー・言い淀みを除いた本文を、partial / final / 会話履歴で一致させる。
 asr_transcript_mode = "intended"
+# MaAI VAP v3 のシャドー記録（docs/vap-shadow.md）。END / EAGER の前後の発話予測を
+# .runtime/vap-log/ へ残すだけで、判定・猶予・応答には使わない。ファイルが無ければ記録なしで起動する。
+vap_shadow_enabled = true
+vap_binary = "~/GPU/EvenHub-app/speech.cpp-0.20.1/pkg/speech"
+vap_model = "~/.cache/speech.cpp/models/sakasegawa--vap_jp_kyoto-GGUF/52869bb223503aed7a9f92c8eddc3b4b28e0b81a0506350c5d242e5b325d31da/MaAI-VAP-59M-medium-mc-jp-kyoto-v3-F32.gguf"
+vap_threads = 2
 # engine 起動前に必要な空き VRAM。未指定なら transformers 経路は 20、
 # magnitude 経路（engine 側 6GB 程度）は 10。
 # min_free_vram_gib = 20

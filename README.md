@@ -53,7 +53,8 @@ duplex_engine.py（WSL）
     ├─ 音声塔 sidecar（5.76s 窓 → 音声行）
     ├─ magnitude-engine :10101（fork、GGUF QAT、live KV 追記）
     ├─ irodori-cpu 常駐 TTS worker（CPU）
-    └─ speech.cpp 0.20.0 ASR（CPU、Haas-ja-v1.5 streaming）
+    ├─ speech.cpp 0.20.0 ASR（CPU、Haas-ja-v1.5 streaming）
+    └─ speech.cpp 0.20.1 MaAI VAP v3（CPU、記録だけ。無くても動く）
 ```
 
 配信プラットフォーム側の 17863／17865 とは別に、**Web=17963、engine=17965** を使います。
@@ -84,6 +85,7 @@ Gemma 4bit・MTP assistant・ATD 4bit・常駐 TTS の ready 時使用量は 13.
 | Magnitude fork / QAT GGUF | `[magnitude] engine_binary` / `inference_model` / `inference_projector` |
 | MTP assistant | `~/env2/work/aituber-fullduplex/models/gemma-4-E4B-it-assistant` |
 | speech.cpp 0.20.0 | `~/GPU/EvenHub-app/speech.cpp-0.20.0/build/speech` |
+| speech.cpp 0.20.1 / VAP | 任意。`vap_binary` / `vap_model`（[docs/vap-shadow.md](docs/vap-shadow.md)） |
 | irodori-cpu 0.2.1 | `~/.local/bin/irodori-cpu` |
 | TTS | `irodori-tts-v5-mf`、CPU 6 threads、steps=4、Fast Decoder |
 | ASR | `haas-ja-v1.5`、CPU 6 threads、160ms chunk、intended |
@@ -352,6 +354,7 @@ npm run test:browser
 - **Irodori-TTS v4.1 Small**: **MIT License**。モデルカードの倫理上の制限（同意のない音声クローン、
   ディープフェイク・誤情報の禁止等）も確認してください。
 - **speech.cpp**: **MIT License**。
+- **MaAI VAP v3（京都大学版）**: **MIT License**。内蔵の Mimi エンコーダー（Kyutai）は **CC-BY-4.0**。
 - **Parakeet Japanese ASR**: **CC-BY-4.0**。配布元のモデルカードに従ってください。
 - 待機・口パク画像とロゼのキャラクター素材は、ユーザー提供素材をプロジェクト内へコピーしたものです。
   この README は素材自体への新しいオープンライセンスを付与するものではありません。
