@@ -37,6 +37,9 @@ GEMMA_WINDOW = int(5.76 * SR)
 # 1 つの音声ブロックの 1 span は「<|audio>（開始）＋ <|audio|>（行のプレースホルダ）＋ <audio|>（終了）」。
 AUDIO_SPAN = '<|audio><|audio|><audio|>'
 
+# 空だった返答を作り直すときの温度。
+RETRY_TEMPERATURE = 0.7
+
 
 def check_magnitude_ready(base_url, timeout=5.0):
     """起動前に fork の health を確認する。未起動時に transformers へは落とさない。"""
@@ -253,6 +256,8 @@ class MagnitudeSession:
         self._live_sent = 0
         self._live_epoch = 0
         self._live_done = False
+        self._retried = False
+        self._resumed_live = False
         self._epoch = getattr(self, '_epoch', 0) + 1
         self._audio_pcm = b''
         self._pcm_history = b''
@@ -352,7 +357,9 @@ class MagnitudeSession:
         return clauses
 
     def _begin_reply(self):
-        keep_live = self.live_kv and self.correction_mode and self._live_id is not None
+        # 終わった request は続きを作れない。引き継ぐのは、まだ生きているものだけ。
+        keep_live = (self.live_kv and self.correction_mode and self._live_id is not None
+                     and not self._live_done)
         if not keep_live:
             self._close_live()
         self.mode = 'model'
@@ -368,6 +375,8 @@ class MagnitudeSession:
             self._epoch += 1
         self._queue = []
         self._round_stopped = False
+        self._retried = False       # 空だったので作り直したか
+        self._resumed_live = keep_live
         if not keep_live:
             self._round_active = False
 
@@ -523,7 +532,7 @@ class MagnitudeSession:
                 self._round_stopped = True
                 return
             result = self._post({'prompt': prompt, 'audio': audio, 'max_tokens': budget,
-                                 'temperature': self.temperature, 'seed': self.seed,
+                                 'temperature': self._round_temperature(), 'seed': self.seed,
                                  'cache': True})
             posted = time.perf_counter()
         except Exception as exc:  # noqa: BLE001  1 回の失敗で常駐を止めない
@@ -628,10 +637,11 @@ class MagnitudeSession:
                     return
                 self._live_sent = len(audio)
                 self._live_next = 0
+                self._live_epoch = 0        # 番号は request ごと。前の割り込みの分を持ち越さない
                 self._live_done = False
             result = self._post_path('/v1/spike/duplex/start', {
                 'prompt': prompt, 'audio': audio, 'max_tokens': self.max_tokens,
-                'temperature': self.temperature, 'seed': self.seed, 'cache': False})
+                'temperature': self._round_temperature(), 'seed': self.seed, 'cache': False})
             live_id = int(result['id'])
             with self._state:
                 current = epoch == self._epoch
@@ -735,6 +745,33 @@ class MagnitudeSession:
             return False
         return True
 
+    def _round_temperature(self):
+        """空だった返答の作り直しだけ、温度を上げる（同じ入力の貪欲生成は、また空になる）。"""
+        if self._retried and not self._resumed_live:
+            return max(self.temperature, RETRY_TEMPERATURE)
+        return self.temperature
+
+    def _retry_empty(self):
+        """何も言わないまま終わった返答を、1 回だけ新しい request で作り直す。"""
+        # 確定前の下書きは、空なら確定時に作り直す。ここでは表に出る返答だけを見る。
+        if (self._retried or self.turn_draft or self.speculative
+                or _shared().strip_tags(self.emitted, self.gestures).strip()):
+            return False
+        log.info('magnitude empty reply (%d tok); generating once more', self._generated)
+        self._close_live()
+        with self._state:
+            self.emitted = ''
+            self.clause_buf = ''
+            self.response_ids = []
+            self._queue = []
+            self._generated = 0
+            self._round_stopped = False
+        self._retried = True
+        return True
+
+    def unspoken_reply(self):
+        return _shared().unspoken_reply(self)
+
     def _finish(self):
         if not self.generating:
             return
@@ -743,6 +780,8 @@ class MagnitudeSession:
             self.clause_buf = ''
         if rest:
             self._emit(rest)
+        if self._retry_empty():
+            return
         log.info('magnitude reply stop: %d tok %r', self._generated, self.emitted[:160])
         self.generating = False
         self.finished = True

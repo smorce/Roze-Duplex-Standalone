@@ -54,7 +54,7 @@ duplex_engine.py（WSL）
     ├─ magnitude-engine :10101（fork、GGUF QAT、live KV 追記）
     ├─ irodori-cpu 常駐 TTS worker（CPU）
     ├─ speech.cpp 0.20.0 ASR（CPU、Haas-ja-v1.5 streaming）
-    └─ speech.cpp 0.20.1 MaAI VAP v3（CPU、記録だけ。無くても動く）
+    └─ speech.cpp 0.20.1 MaAI VAP v3（CPU、猶予の短縮と記録。無くても動く）
 ```
 
 配信プラットフォーム側の 17863／17865 とは別に、**Web=17963、engine=17965** を使います。

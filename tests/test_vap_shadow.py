@@ -117,6 +117,17 @@ def test_end_is_written_with_predictions_through_the_grace(make):
     assert row['context_s'] == 1.28
 
 
+def test_predictions_are_read_without_poll(make, monkeypatch):
+    """select.poll の無い環境（Windows など）でも、予測を読み、worker の終了に気付く。"""
+    monkeypatch.delattr(vap_shadow.select, 'poll', raising=False)
+    shadow = make(limit=24)                     # 24 個答えたら終了する
+    engine, _ = engine_with(shadow, script())
+    talk(engine, 4, 1000)
+    talk(engine, 2)
+    wait(lambda: shadow.last_error == 'worker stopped')
+    assert shadow.predictions == 24 and shadow.starts == 1
+
+
 def test_resumed_speech_is_paired_with_the_same_judgement(make):
     shadow = make()
     engine, _ = engine_with(shadow, script(resume_after=2))

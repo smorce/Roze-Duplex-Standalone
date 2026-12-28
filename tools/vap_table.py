@@ -1,4 +1,4 @@
-"""VAP のシャドー記録から、END / EAGER の後に話し続けたかと予測を突き合わせた表を出す。
+"""VAP の記録から、END / EAGER の後に話し続けたかと予測を突き合わせた表と、猶予を短縮した結果を出す。
 
     python tools/vap_table.py .runtime/vap-log/*.jsonl
 
@@ -99,7 +99,8 @@ def separation(rows, ms):
 
 
 def shortening(rows, grace, value):
-    """grace chunk の時点で予測がしきい値未満なら確定していた場合。実際の猶予は変えていない。"""
+    """grace chunk の時点で予測がしきい値未満なら確定していた場合。実際に短縮した記録も、
+    元の猶予の終わりまで観測しているので、同じ条件で数えられる。"""
     out = ['| 種別 | しきい値 | 短縮する件数 | うち誤END | 短縮時の誤END率 | 見送って待つ件数 |',
            '|---|---:|---:|---:|---:|---:|']
     kinds = defaultdict(list)
@@ -119,9 +120,29 @@ def shortening(rows, grace, value):
     return '\n'.join(out) + '\n'
 
 
+def shortened(rows, grace_ms):
+    """実際に猶予を短縮した結果。誤 END は、確定した後、元の猶予の内に話し続けた件。"""
+    ends = [r for r in rows if r.get('format') == FORMAT and 'fast' in r
+            and (r['kind'], r['event']) == ('turn', 'end')]
+    # 短縮 1 回につき 1 件。確定より前に次の END で数え直しになった END は、確定に使っていない。
+    cut = [r for r in ends if r['fast'] is not None
+           and (r['next'] is None or r['next'] > r['fast'])]
+    known = [r for r in cut if r['outcome'] in ('resumed', 'committed')]
+    wrong = sum(r['outcome'] == 'resumed' for r in known)
+    out = ['通常ターンの END %d 件 / 短縮 %d 件' % (len(ends), len(cut))]
+    if cut:
+        out.append('誤END: %d/%d%s、結果不明 %d 件' % (
+            wrong, len(known), '（件数不足）' if len(known) < MIN_TRIALS
+            else '（%.0f%%）' % (100 * wrong / len(known)), len(cut) - len(known)))
+        ms = median(r['fast_ms'] for r in cut)
+        out.append('END から確定まで: 中央値 %dms（短縮なしは約 %dms）' % (ms, grace_ms))
+    return '\n'.join(out) + '\n'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('logs', nargs='+')
+    parser.add_argument('--grace', type=int, default=4, help='grace_chunks の値（表示だけに使う）')
     args = parser.parse_args(argv)
     rows, broken = load(args.logs)
     left = defaultdict(int)
@@ -143,6 +164,8 @@ def main(argv=None):
     if lags:
         print('音声が届いてから予測が出るまで: 中央値 %dms / p95 %dms / 最大 %dms（%d フレーム）' % (
             median(lags), lags[int(len(lags) * 0.95)], lags[-1], len(lags)))
+    print('\n### 実際に短縮した結果\n')
+    print(shortened(rows, args.grace * CHUNK_MS))
     for ms in (0, CHUNK_MS, 2 * CHUNK_MS):
         print('\n### 判定から %dms 後の予測（ユーザー側）\n' % ms)
         unknown = sum(frame_at(row, ms) is not None and known_at(row, ms) is None for row in good)

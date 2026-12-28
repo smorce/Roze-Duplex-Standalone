@@ -1,9 +1,10 @@
-"""MaAI VAP v3 のシャドー記録。END / EAGER の前後の発話予測を残すだけで、会話の判断には使わない。
+"""MaAI VAP v3 の予測。END / EAGER の前後の値を記録し、最新の値を猶予の短縮に渡す。
 
 speech.cpp 0.20.1 の `speech worker` を常駐させ、A=マイク、B=ロゼの再生音声を 80ms ずつ渡す。
 engine から呼ばれる関数は、待たないキューへ積むだけで例外も返さない。位置合わせ・worker との
 やり取り・ファイルへの書き込みは、すべて専用スレッドで行う。専用スレッドは logging を使わない。
 出力先が詰まると、同じ handler を使う音声処理のログまで待つため。失敗は stats に残す。
+短縮するかは engine が決める（DuplexEngine._commit_early）。使える予測が無ければ短縮しない。
 
 時刻の基準は、受け取ったマイクのサンプル数（以下「位置」）。再生音声は、ブラウザの再生通知が
 届いた時点の位置から、送った WAV を並べて作る。使い方と制約は docs/vap-shadow.md。
@@ -15,7 +16,9 @@ import collections
 import io
 import json
 import logging
+import os
 import queue
+import select
 import shutil
 import subprocess
 import threading
@@ -31,6 +34,32 @@ FRAME = 1280                # 80ms。モデルが 1 回の予測に使う長さ
 # 記録の形式。項目の意味を変えたら進める（tools/vap_table.py は同じ番号の記録だけを集計する）。
 # 番号の無い記録は、再生音声が不明だった影響の残る予測を「分かっている」と書いていることがある。
 FORMAT = 2
+PEEK_S = 0.005              # Windows で worker の出力を確かめる間隔
+
+
+def output_waiter(pipe):
+    """pipe に読める出力が届くか、終わるまで待つ関数を返す。戻った後の os.read は待たない。
+
+    読み取り自体は _read が lock の中で行うので、ここでは読まない。
+    """
+    if hasattr(select, 'poll'):
+        ready = select.poll()
+        ready.register(pipe, select.POLLIN)
+        return ready.poll
+    if os.name != 'nt':
+        return lambda: select.select([pipe], [], [])
+    # Windows の select はソケット専用。パイプは、届いた量を短い間隔で確かめる。
+    import _winapi
+    import msvcrt
+    handle = msvcrt.get_osfhandle(pipe.fileno())
+
+    def wait():
+        try:
+            while not _winapi.PeekNamedPipe(handle, 0)[0]:
+                time.sleep(PEEK_S)
+        except OSError:
+            pass                        # 終わったか壊れた。どちらかは os.read が決める
+    return wait
 
 
 def to_track(wav):
@@ -63,6 +92,8 @@ class VapShadow:
     WAIT_S = 3.0                # 記録を閉じてから、残りの予測を待つ上限
     VOICES = 32                 # 再生を待つ WAV の保持数
     MAX_RESTARTS = 3
+    FRESH_S = 0.6               # 猶予の短縮に使う予測の古さの上限（マイク音声が届いてから）
+    HEARD_S = 4.0               # 短縮に使う予測で、モデルが続けて聞いている長さの下限
 
     def __init__(self, command, directory, token):
         self.command = list(command)
@@ -92,6 +123,18 @@ class VapShadow:
         # (フレームの終わりの位置, 何秒前まで再生音声が不明だったか, 遅れ, 予測)
         self.frames = collections.deque(maxlen=int(40 * SR / FRAME))
         self.pending = collections.OrderedDict()
+        # 最後の予測 (フレームの終わりの位置, 届いた時刻, 再生音声の不明, 聞いた長さ, p_bins のユーザー側,
+        # 出どころの (worker, 流れの番号))。いまの流れの予測だけを置き、流れが終わったら None に戻す
+        # （_drop_stream）。丸ごと差し替え、engine は読むだけなので、ロックは要らない。
+        self.latest = None
+        # 停止・失敗を読み取った worker と、流れ (worker, 番号)。読み取りと同じ lock の中で足し、消さない。
+        # 流れも worker と組にする。交代した前の worker の失敗を、いまの流れに及ぼさないため。
+        # 処理待ちの予測が後から latest に入っても、使うときに出どころで弾く（still_talking）。
+        self.dead = set()
+        self.telling = False        # worker へ書き込み中。失敗するかもしれないので、その間は短縮しない
+        # 「worker の出力の読み取り → 無効化」と、engine の「予測の照合 → 短縮の確定」を前後どちらかに
+        # 決める。中では待つ処理をしない（engine の音声処理が止まるため）。
+        self.lock = threading.Lock()
         self.starts = 0
         self.written = 0
         self.predictions = 0
@@ -134,13 +177,29 @@ class VapShadow:
     def closed(self, rec):
         self._put('closed', id(rec), self.now, dict(rec), time.monotonic())
 
+    def still_talking(self, after):
+        """240〜720ms 先にユーザーが話している確率。after より後まで聞いた予測が使えなければ None。
+
+        古い予測、再生音声が不明だった流れの予測、聞き始めて間もない予測は使わない。
+        返した値は、直後に無効になりうる。確定に使うときは、lock の中で取り直して、そのまま確定する。
+        """
+        latest = self.latest
+        if latest is None or self.stopping or self.telling:
+            return None
+        pos, heard, unknown, context, bins, source = latest
+        if (not self.dead.isdisjoint((source[0], source)) or pos <= after or unknown is not None
+                or context < self.HEARD_S or time.monotonic() - heard > self.FRESH_S):
+            return None
+        return bins[1]
+
     def stats(self):
         return {'written': self.written, 'predictions': self.predictions, 'streams': self.streams,
                 'starts': self.starts, 'lost': self.lost, 'errors': self.errors,
                 'last_error': self.last_error}
 
     def close(self):
-        self.stopping = True
+        with self.lock:
+            self.stopping = True
         self._put('stop')
         if self.thread.is_alive():
             self.thread.join(timeout=3)
@@ -169,10 +228,13 @@ class VapShadow:
             except Exception as exc:  # noqa: BLE001  記録の失敗で会話を止めない
                 self.errors += 1
                 self.last_error = '%s: %s' % (type(exc).__name__, exc)
-                self.base = None
+                self._drop_stream()
 
     def _on_stop(self):
         pass
+
+    def _on_wake(self):
+        pass                            # 予測が届いた。_loop の _drain が拾う
 
     def _on_voice(self, voice, wav):
         self.wavs[voice] = wav
@@ -273,8 +335,14 @@ class VapShadow:
     def _end_stream(self, how='hang_up'):
         if self.base is not None and self.child is not None:
             self._tell({'type': how, 'id': str(self.stream)})
-        self.base = None
+        self._drop_stream()
         self.sent = self.got = 0
+
+    def _drop_stream(self):
+        """いまの流れは終わり。その予測は、もう猶予の短縮に使わない。"""
+        self.base = None
+        with self.lock:
+            self.latest = None
 
     def _spawn(self):
         """常駐 worker を起こす。落ちたら 3 回まで起こし直し、以後は記録なしで続ける。"""
@@ -293,25 +361,75 @@ class VapShadow:
         return True
 
     def _tell(self, message):
+        # 書き込みは待つことがあるので lock の中ではできない。代わりに、失敗の後始末が済むまで予測を使わせない。
+        with self.lock:
+            self.telling = True
         try:
             self.child.stdin.write(json.dumps(message).encode('ascii') + b'\n')
             self.child.stdin.flush()
         except (OSError, ValueError):
             self._gone(self.child)
             raise
+        finally:
+            self.telling = False
 
     def _read(self, child):
-        for line in child.stdout:
-            try:
-                self.arrived.append((child, time.monotonic(), json.loads(line)))
-            except ValueError:
-                continue
-        self.arrived.append((child, time.monotonic(), None))
+        """worker の出力を読み続ける。どう終わっても、その worker の予測を無効にする。"""
+        rest = b''
+        try:
+            wait = output_waiter(child.stdout)
+            while rest is not None:
+                wait()                  # 待つのは lock の外。読むのはこのスレッドだけなので、次の read は待たない
+                with self.lock:
+                    rest, messages = self._receive(child, rest)
+                for message in messages:
+                    self.arrived.append((child, time.monotonic(), message))
+                try:
+                    self.queue.put_nowait(('wake',))    # 次のマイク音声を待たずに予測を使えるようにする
+                except queue.Full:
+                    pass
+        except Exception:  # noqa: BLE001  もう読めないので、動いていても使わない
+            with self.lock:
+                self.dead.add(child)
+            child.kill()
+        finally:
+            self.arrived.append((child, time.monotonic(), None))
+
+    def _receive(self, child, rest):
+        """届いている出力を読み、停止・失敗なら無効にする。lock の中で呼ぶ。(行の残り, 届いた内容) を返す。
+
+        読んでから無効にするまでの間に engine が確定できないよう、読むこと自体を lock の中で行う。
+        行の残りが None なら、出力は終わり。
+        """
+        try:
+            data = os.read(child.stdout.fileno(), 65536)
+            lines = (rest + data).split(b'\n')
+            rest = lines.pop() if data else None
+            messages = []
+            for line in lines:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get('type') == 'fatal':
+                    self.dead.add(child)
+                elif message.get('type') == 'error':
+                    # 番号が無ければ、その worker のいまの流れの失敗とみなす（_drain も同じ）。
+                    self.dead.add((child, str(message.get('id') or self.stream)))
+                messages.append(message)
+            if rest is None:
+                self.dead.add(child)
+            return rest, messages
+        except Exception:
+            self.dead.add(child)
+            raise
 
     def _gone(self, child):
         if child is self.child:
             self.child = None
-            self.base = None
+            self._drop_stream()
             self.sent = self.got = 0
             self.arrivals.clear()
             self.last_error = 'worker stopped'
@@ -326,15 +444,18 @@ class VapShadow:
                 pos, heard, unknown = self.arrivals.pop(key, (None, None, None))
                 if pos is None:
                     continue
-                if key[0] == self.stream:
-                    self.got = key[1] + 1
                 self.predictions += 1
                 self.frames.append((pos, unknown, round((at - heard) * 1000), message['frame']))
+                if key[0] == self.stream and self.base is not None:
+                    self.got = key[1] + 1
+                    self.latest = (pos, heard, unknown, self.got * FRAME / SR,
+                                   message['frame']['p_bins'][0], (child, str(key[0])))
             elif message.get('type') in ('error', 'fatal'):
                 self.errors += 1
                 self.last_error = str((message.get('error') or {}).get('message'))[:200]
-                if message.get('id') == str(self.stream):
-                    self.base = None
+                # 流れの番号が無い失敗は、worker 全体の失敗とみなす。
+                if child is self.child and message.get('id') in (None, str(self.stream)):
+                    self._drop_stream()
 
     # ---- 記録 ----
 
