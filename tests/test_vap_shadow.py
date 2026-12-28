@@ -64,9 +64,9 @@ def wait(condition, seconds=10):
 def make(tmp_path):
     made = []
 
-    def build(limit=0, command=None):
+    def build(limit=0, command=None, **options):
         shadow = vap_shadow.VapShadow(command or [sys.executable, '-c', WORKER, str(limit)],
-                                      tmp_path / 'vap', 'run')
+                                      tmp_path / 'vap', 'run', **options)
         shadow.start()
         made.append(shadow)
         return shadow
@@ -263,7 +263,7 @@ def test_time_alone_never_brings_predictions_back(make):
 
 @pytest.mark.parametrize('failure', ['hang_up', 'turn_taking', 'refused', 'spawn'])
 def test_failed_restart_never_returns_a_tainted_prediction(make, failure):
-    shadow = make()
+    shadow = make(restart_delay_s=0.05)
     shadow.playing(True, 'lost')
     shadow.mic(tone(1280 * 2, 0))
     wait(lambda: len(shadow.frames) == 2)
@@ -442,16 +442,82 @@ def test_conversation_is_identical_whatever_happens_to_the_shadow(make, tmp_path
     assert stuck.lost > 0
 
 
-def test_worker_that_keeps_dying_is_given_up_after_three_restarts(make):
-    shadow = make(limit=2)
-    for _ in range(8):
-        before = shadow.starts
-        shadow.mic(tone(1280 * 4, 0))
-        wait(lambda: shadow.queue.empty() and (shadow.child is None or shadow.starts == before))
-        time.sleep(0.1)
-    wait(lambda: shadow.child is None)
-    assert shadow.starts == 4
-    assert shadow.thread.is_alive()
+@pytest.mark.parametrize('failure', ['exit', 'spawn'])
+def test_worker_retries_with_capped_backoff(make, monkeypatch, failure):
+    attempts = []
+    popen = vap_shadow.subprocess.Popen
+
+    def failing(*args, **kwargs):
+        attempts.append(time.monotonic())
+        if len(attempts) <= 4 and failure == 'spawn':
+            raise OSError('failed to start')
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(vap_shadow.subprocess, 'Popen', failing)
+    monkeypatch.setattr(vap_shadow.VapShadow, 'MAX_RESTART_DELAY_S', 0.15)
+    # 最初の4回だけの終了を待ち、それ以降はマイク入力なしでも起動する。
+    shadow = make(limit=1 if failure == 'exit' else 0, restart_delay_s=0.05)
+    shadow.mic(tone(1280, 0))
+    if failure == 'exit':
+        for count in range(2, 5):
+            wait(lambda: shadow.restarts == count - 1)
+            shadow.mic(tone(1280, 0))
+    wait(lambda: len(attempts) >= 5)
+    assert all(b - a >= delay for a, b, delay in zip(attempts, attempts[1:], [0.05, 0.10, 0.15, 0.15]))
+    assert shadow.retry_delay == 0.15
+    wait(lambda: shadow.restarts == (4 if failure == 'exit' else 1))
+    shadow.HEARD_S = 0.0
+    shadow.mic(tone(1280, 0))
+    wait(lambda: shadow.predictions >= (5 if failure == 'exit' else 1))
+    if failure == 'spawn':
+        assert shadow.still_talking(0) == 0.0 and shadow.retry_delay == 0.05
+
+
+@pytest.mark.parametrize('failure', ['exit', 'spawn'])
+def test_restart_can_be_disabled(make, failure):
+    command = ['/nonexistent/speech'] if failure == 'spawn' else None
+    shadow = make(limit=1, command=command, restart_enabled=False, restart_delay_s=0.01)
+    shadow.mic(tone(1280, 0))
+    wait(lambda: shadow.last_error)
+    shadow.mic(tone(1280, 0))
+    wait(lambda: shadow.mic_end == 2560)
+    assert shadow.starts == 1 and shadow.restarts == 0 and shadow.child is None
+    assert shadow.retry_at is None and shadow.still_talking(0) is None
+
+
+@pytest.mark.parametrize('failure', ['fatal', 'read', 'write'])
+def test_worker_is_replaced_after_io_failure(make, monkeypatch, failure):
+    command = None
+    if failure == 'fatal':
+        # 終了しない worker の fatal でも回復する。本文は stats に残さない。
+        fatal_worker = WORKER.replace('sys.exit(1)', 'say({"type": "fatal", "error": {"message": "secret"}})')
+        command = [sys.executable, '-c', fatal_worker, '2']
+    shadow = make(command=command, restart_delay_s=0.05)
+    shadow.HEARD_S = 0.0
+    shadow.mic(tone(1280, 0))
+    wait(lambda: shadow.still_talking(0) == 0.0)
+    old = shadow.child
+    shadow.command = [sys.executable, '-c', WORKER, '0']
+    if failure == 'read':
+        receive = shadow._receive
+
+        def failed_read(child, rest):
+            if child is old:
+                raise OSError('read failed')
+            return receive(child, rest)
+
+        monkeypatch.setattr(shadow, '_receive', failed_read)
+    elif failure == 'write':
+        def failed_flush():
+            raise BrokenPipeError('write failed')
+
+        monkeypatch.setattr(old.stdin, 'flush', failed_flush)
+    shadow.mic(tone(1280, 0))
+    wait(lambda: shadow.restarts == 1)         # 追加のマイク入力を待たない
+    assert shadow.child is not old and old.poll() is not None
+    assert shadow.still_talking(0) is None and 'secret' not in shadow.last_error
+    shadow.mic(tone(1280, 100))
+    wait(lambda: shadow.still_talking(0) == 0.1)
 
 
 def test_dropped_microphone_restarts_the_stream(make):

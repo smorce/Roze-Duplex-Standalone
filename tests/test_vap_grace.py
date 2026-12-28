@@ -21,6 +21,7 @@ class Vap:
     """予測だけを差し替えられる代役。判定のしかたは本物の still_talking を使う。"""
     FRESH_S, HEARD_S = vap_shadow.VapShadow.FRESH_S, vap_shadow.VapShadow.HEARD_S
     stopping = False
+    child = None
     dead = frozenset()
     telling = False
     still_talking = vap_shadow.VapShadow.still_talking
@@ -353,7 +354,9 @@ def test_prediction_is_dropped_when_its_stream_ends(make, failure):  # noqa: F81
         shadow.arrivals[(int(stream), 9)] = (CHUNK * 2, time.monotonic(), None)
         before = shadow.predictions
         say({'type': 'prediction', 'id': stream, 'seq': 9, 'frame': {'p_bins': [[0.0] * 4] * 2}})
-        wait(lambda: shadow.predictions == before + 1)
+        shadow.voice('barrier', '')
+        wait(lambda: 'barrier' in shadow.wavs)
+        assert shadow.predictions == before + (1 if failure == 'error' else 0)
         assert shadow.still_talking(0) is None
 
 
@@ -380,6 +383,20 @@ def test_failed_worker_returns_to_the_full_grace(make, failure):  # noqa: F811
     assert engine.mode == 'user' and engine.vap_commits == 0
     talk(engine, 3)
     assert engine.mode != 'user' and engine.vap_commits == 0
+    assert shadow.restarts == 0
+    wait(lambda: shadow.restarts == 1)          # 次の発話を始めなくても worker は復旧する
+
+    recovered = OP.DuplexEngine(ScriptedAtd(END_AT_3 + [Step()] * 8), FakeSession(tokens=1), FakeSynth(),
+                                lambda message: None, grace_chunks=4, tick_samples=320,
+                                vap_shadow=shadow, vap_grace_threshold=0.3)
+    talk(recovered, 4, 1000)
+    talk(recovered, 1)
+    wait(lambda: recovered.pump() is not None and recovered.mode != 'user', 3)
+    talk(recovered, 3)
+    wait(lambda: shadow.written == 2)
+    first, second = rows(shadow)
+    assert first['waited'] == 4 and not first.get('fast')
+    assert second['fast'] == 1 and second['worker_restarts'] == 1 and recovered.vap_commits == 1
 
 
 class Pipe(io.RawIOBase):
@@ -424,8 +441,63 @@ class Worker:
     def kill(self):
         self.killed = True
 
+    def wait(self, timeout=None):
+        assert self.killed
+
 
 FAILURES = ['exit', 'fatal', 'fatal_with_id', 'error', 'error_with_id', 'read_error']
+
+
+@pytest.mark.parametrize(('failure', 'when', 'expected'), [
+    ('error', 'before_gap', 0.1),
+    ('error_with_id', 'before_gap', 0.1),
+    ('error', 'after_end', 0.1),
+    ('error', 'current', None),
+])
+def test_stream_error_scope_is_fixed_at_receive(tmp_path, failure, when, expected):
+    shadow = vap_shadow.VapShadow(['unused'], tmp_path, 'run')
+    shadow.child = child = Worker()
+    frame = bytes(vap_shadow.FRAME * 2)
+    pos = 0
+
+    def mic(frames=1):
+        nonlocal pos
+        shadow._on_mic(pos, frame * frames, time.monotonic(), shadow.sound)
+        pos += vap_shadow.FRAME * frames
+
+    def receive():
+        with shadow.lock:
+            rest, messages = shadow._receive(child, b'')
+        assert rest == b''
+        shadow.arrived.extend((child, time.monotonic(), message) for message in messages)
+
+    try:
+        mic()
+        if when == 'after_end':
+            shadow._end_stream()
+        child.fail(failure)
+        receive()
+        if when == 'current':
+            assert (child, '1') in shadow.dead
+        elif when == 'after_end':
+            assert shadow.still_talking(0) is None
+        if when != 'current':
+            pos += vap_shadow.FRAME          # 1 フレーム抜けたため、次の入力から別の流れを開始する。
+        frames = int(shadow.HEARD_S * vap_shadow.SR / vap_shadow.FRAME)
+        mic(frames - (shadow.sent if when == 'current' else 0))
+        assert shadow.stream == (1 if when == 'current' else 2)
+        child.say({'type': 'prediction', 'id': str(shadow.stream), 'seq': shadow.sent - 1,
+                   'frame': {'p_bins': [[0.1] * 4] * 2}})
+        receive()
+        assert shadow.predictions == 0
+        shadow._drain()
+        assert shadow.predictions == 1
+        assert shadow.still_talking(0) == expected
+        assert (shadow.base is None) == (expected is None)
+    finally:
+        os.close(child.output)
+        os.close(child.stdout.fileno())
+        child.stdout.close()
 
 
 def reading(shadow, child=None):
@@ -454,7 +526,8 @@ def test_received_failure_beats_a_prediction_still_in_the_queue(tmp_path, failur
         getattr(shadow, '_on_' + name)(*args)
 
     def process_predictions():
-        held = [item for item in shadow.arrived if (item[2] or {}).get('type') != 'prediction']
+        held = [item for item in shadow.arrived
+                if not isinstance(item[2], dict) or item[2].get('type') != 'prediction']
         for item in held:
             shadow.arrived.remove(item)         # 失敗の項目には、まだ達していない
         shadow._drain()
@@ -643,13 +716,19 @@ def test_failure_only_affects_the_worker_it_came_from(tmp_path, failure, current
     shadow._begin_stream(engine.end_heard[0] - CHUNK * 3)
     end = engine.end_heard[0] + CHUNK
     shadow.arrivals[(shadow.stream, 11)] = (end, time.monotonic(), None)
+    # 古い worker が現行の流れ番号を返しても、新しい予測の入力に対応づけない。
+    shadow.arrived.append((old, time.monotonic(), {
+        'type': 'prediction', 'id': str(shadow.stream), 'seq': 11, 'frame': {'p_bins': [[0.0] * 4] * 2}}))
     predict(shadow, 11, 0.1)
     assert shadow.stream == 2 and shadow.still_talking(0) == 0.1
     source = new if current else old
     if failure is not None:
         source.fail(failure, '2' if current else '1')
         reading(shadow, source)
-        wait(lambda: shadow.dead)
+        if failure == 'error' and not current:
+            wait(lambda: shadow.arrived)      # 旧 worker の番号なし error には現行の流れを割り当てない。
+        else:
+            wait(lambda: shadow.dead)
         if failure in ('exit', 'read_error'):
             wait(lambda: shadow.arrived)
     if failure is None or not current:

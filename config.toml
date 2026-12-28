@@ -69,6 +69,9 @@ vap_shadow_enabled = true
 vap_binary = "~/GPU/EvenHub-app/speech.cpp-0.20.1/pkg/speech"
 vap_model = "~/.cache/speech.cpp/models/sakasegawa--vap_jp_kyoto-GGUF/52869bb223503aed7a9f92c8eddc3b4b28e0b81a0506350c5d242e5b325d31da/MaAI-VAP-59M-medium-mc-jp-kyoto-v3-F32.gguf"
 vap_threads = 2
+# 停止・致命的エラー・入出力失敗の後、初回はこの秒数だけ待って worker を再起動する。
+vap_restart_enabled = true
+vap_restart_delay_s = 1.0
 # 通常ターンの END から vap_grace_chunks（×320ms）後までを聞いた予測で、240〜720ms 先にユーザーが
 # 話している確率が vap_grace_threshold 未満なら、grace_chunks を待たずに確定する。予測が無い・古い・
 # 再生音声が不明なら従来どおり待つ。訂正には使わない。初期値は実会話 1 本（49 件）から決めた。

@@ -16,6 +16,7 @@ import collections
 import io
 import json
 import logging
+import math
 import os
 import queue
 import select
@@ -91,13 +92,21 @@ class VapShadow:
     CONTEXT_S = 30.0            # モデルが見る過去の長さ
     WAIT_S = 3.0                # 記録を閉じてから、残りの予測を待つ上限
     VOICES = 32                 # 再生を待つ WAV の保持数
-    MAX_RESTARTS = 3
+    RESTART_DELAY_S = 1.0       # 最初の再試行までの秒数
+    MIN_RESTART_DELAY_S = 0.05  # 極端に短い設定でも起動を繰り返し続けない
+    MAX_RESTART_DELAY_S = 30.0  # 連続失敗時の間隔の上限（設定の初回間隔が長ければそちらを優先）
     FRESH_S = 0.6               # 猶予の短縮に使う予測の古さの上限（マイク音声が届いてから）
     HEARD_S = 4.0               # 短縮に使う予測で、モデルが続けて聞いている長さの下限
 
-    def __init__(self, command, directory, token):
+    def __init__(self, command, directory, token, *, restart_enabled=True, restart_delay_s=RESTART_DELAY_S):
         self.command = list(command)
         self.path = Path(directory) / (token + '.jsonl')
+        self.restart_enabled = restart_enabled
+        if not math.isfinite(restart_delay_s) or restart_delay_s <= 0:
+            restart_delay_s = self.RESTART_DELAY_S
+        self.restart_delay_s = max(self.MIN_RESTART_DELAY_S, restart_delay_s)
+        self.retry_at = None
+        self.retry_delay = self.restart_delay_s
         self.queue = queue.Queue(maxsize=self.QUEUE)
         # engine 側（音声処理のロックの中）だけが書く。
         self.received = 0           # 受け取ったマイクのサンプル数
@@ -127,7 +136,7 @@ class VapShadow:
         # 出どころの (worker, 流れの番号))。いまの流れの予測だけを置き、流れが終わったら None に戻す
         # （_drop_stream）。丸ごと差し替え、engine は読むだけなので、ロックは要らない。
         self.latest = None
-        # 停止・失敗を読み取った worker と、流れ (worker, 番号)。読み取りと同じ lock の中で足し、消さない。
+        # 停止・失敗を読み取った worker と、流れ (worker, 番号)。読み取りと同じ lock の中で足す。
         # 流れも worker と組にする。交代した前の worker の失敗を、いまの流れに及ぼさないため。
         # 処理待ちの予測が後から latest に入っても、使うときに出どころで弾く（still_talking）。
         self.dead = set()
@@ -136,6 +145,7 @@ class VapShadow:
         # 決める。中では待つ処理をしない（engine の音声処理が止まるため）。
         self.lock = threading.Lock()
         self.starts = 0
+        self.restarts = 0
         self.written = 0
         self.predictions = 0
         self.streams = 0
@@ -187,48 +197,53 @@ class VapShadow:
         if latest is None or self.stopping or self.telling:
             return None
         pos, heard, unknown, context, bins, source = latest
-        if (not self.dead.isdisjoint((source[0], source)) or pos <= after or unknown is not None
+        if (source[0] is not self.child or not self.dead.isdisjoint((source[0], source))
+                or pos <= after or unknown is not None
                 or context < self.HEARD_S or time.monotonic() - heard > self.FRESH_S):
             return None
         return bins[1]
 
     def stats(self):
         return {'written': self.written, 'predictions': self.predictions, 'streams': self.streams,
-                'starts': self.starts, 'lost': self.lost, 'errors': self.errors,
+                'starts': self.starts, 'restarts': self.restarts, 'lost': self.lost, 'errors': self.errors,
                 'last_error': self.last_error}
 
     def close(self):
         with self.lock:
             self.stopping = True
+        self._kill(self.child)     # 書き込み中なら、先に worker を止めて待ちを解除する
         self._put('stop')
         if self.thread.is_alive():
             self.thread.join(timeout=3)
-        child = self.child
-        if child is None:
-            return
-        try:
-            child.kill()            # 記録だけなので、処理中の予測は待たない
-            child.wait(timeout=3)
-        except Exception:  # noqa: BLE001
-            pass
 
     # ---- 専用スレッド ----
 
     def _loop(self):
-        while not self.stopping:
-            try:
-                item = self.queue.get(timeout=0.1)
-            except queue.Empty:
-                item = None
-            try:
-                self._drain()
-                if item is not None:
-                    getattr(self, '_on_' + item[0])(*item[1:])
-                self._write_ready()
-            except Exception as exc:  # noqa: BLE001  記録の失敗で会話を止めない
-                self.errors += 1
-                self.last_error = '%s: %s' % (type(exc).__name__, exc)
-                self._drop_stream()
+        try:
+            while not self.stopping:
+                timeout = 0.1
+                if self.retry_at is not None:
+                    timeout = min(timeout, max(0.0, self.retry_at - time.monotonic()))
+                try:
+                    item = self.queue.get(timeout=timeout)
+                except queue.Empty:
+                    item = None
+                if self.stopping:
+                    break
+                try:
+                    self._drain()
+                    if self.retry_at is not None and time.monotonic() >= self.retry_at:
+                        self._spawn()
+                    if item is not None:
+                        getattr(self, '_on_' + item[0])(*item[1:])
+                    self._write_ready()
+                except Exception as exc:  # noqa: BLE001  記録の失敗で会話を止めない
+                    self.errors += 1
+                    self.last_error = type(exc).__name__
+                    self._drop_stream()
+        finally:
+            if self.child is not None:
+                self._gone(self.child)
 
     def _on_stop(self):
         pass
@@ -274,6 +289,7 @@ class VapShadow:
         if self.sent - self.got > self.MAX_BEHIND:
             self._end_stream('cancel')
         if self.base is None and not self._begin_stream(start):
+            self.segments = [s for s in self.segments if s[1] is None or s[1] > start]
             return
         self.mic_buf += pcm
         while len(self.mic_buf) >= FRAME * 2:
@@ -326,9 +342,13 @@ class VapShadow:
     def _begin_stream(self, pos):
         if self.child is None and not self._spawn():
             return False
-        self.stream += 1
+        with self.lock:
+            self.dead.difference_update([source for source in self.dead
+                                         if isinstance(source, tuple) and source[0] is self.child])
+            self.stream += 1
+            self.base = pos
         self.streams += 1
-        self.base, self.sent, self.got, self.mic_buf = pos, 0, 0, b''
+        self.sent, self.got, self.mic_buf = 0, 0, b''
         self._tell({'type': 'turn_taking', 'id': str(self.stream), 'sample_rate': SR})
         return True
 
@@ -340,35 +360,65 @@ class VapShadow:
 
     def _drop_stream(self):
         """いまの流れは終わり。その予測は、もう猶予の短縮に使わない。"""
-        self.base = None
         with self.lock:
+            self.base = None
             self.latest = None
 
     def _spawn(self):
-        """常駐 worker を起こす。落ちたら 3 回まで起こし直し、以後は記録なしで続ける。"""
-        if self.stopping or self.starts > self.MAX_RESTARTS:
+        """最初のマイク入力、または再試行の時刻に常駐 worker を起こす。"""
+        if self.stopping or (self.starts and (self.retry_at is None or time.monotonic() < self.retry_at)):
             return False
+        self.retry_at = None
         self.starts += 1
-        self.child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL)
+        try:
+            child = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
+        except (OSError, ValueError):
+            self.errors += 1
+            self.last_error = 'worker start failed'
+            self._schedule_restart()
+            return False
+        self.child = child
         try:                            # 遅れの上限までの音声を、書き込みで待たずに渡せる大きさ
             import fcntl
-            fcntl.fcntl(self.child.stdin, 1031, 1 << 20)        # F_SETPIPE_SZ
+            fcntl.fcntl(child.stdin, 1031, 1 << 20)        # F_SETPIPE_SZ
         except (ImportError, OSError):
             pass
-        threading.Thread(target=self._read, args=(self.child,), name='vap-read',
-                         daemon=True).start()
+        try:
+            threading.Thread(target=self._read, args=(child,), name='vap-read', daemon=True).start()
+        except RuntimeError:
+            self.errors += 1
+            self._gone(child, 'worker reader start failed')
+            child.stdout.close()
+            return False
+        if self.starts > 1:
+            self.restarts += 1
         return True
+
+    def _schedule_restart(self):
+        if self.restart_enabled and not self.stopping:
+            self.retry_at = time.monotonic() + self.retry_delay
+            limit = max(self.MAX_RESTART_DELAY_S, self.restart_delay_s)
+            self.retry_delay = min(limit, self.retry_delay * 2)
+
+    @staticmethod
+    def _kill(child):
+        if child is not None:
+            try:
+                child.kill()
+            except OSError:
+                pass
 
     def _tell(self, message):
         # 書き込みは待つことがあるので lock の中ではできない。代わりに、失敗の後始末が済むまで予測を使わせない。
         with self.lock:
             self.telling = True
+            child = self.child
         try:
-            self.child.stdin.write(json.dumps(message).encode('ascii') + b'\n')
-            self.child.stdin.flush()
+            child.stdin.write(json.dumps(message).encode('ascii') + b'\n')
+            child.stdin.flush()
         except (OSError, ValueError):
-            self._gone(self.child)
+            self._gone(child)
             raise
         finally:
             self.telling = False
@@ -376,6 +426,7 @@ class VapShadow:
     def _read(self, child):
         """worker の出力を読み続ける。どう終わっても、その worker の予測を無効にする。"""
         rest = b''
+        reason = None
         try:
             wait = output_waiter(child.stdout)
             while rest is not None:
@@ -384,16 +435,28 @@ class VapShadow:
                     rest, messages = self._receive(child, rest)
                 for message in messages:
                     self.arrived.append((child, time.monotonic(), message))
-                try:
-                    self.queue.put_nowait(('wake',))    # 次のマイク音声を待たずに予測を使えるようにする
-                except queue.Full:
-                    pass
+                if rest is None:
+                    break
+                self._wake()
         except Exception:  # noqa: BLE001  もう読めないので、動いていても使わない
+            reason = 'worker read failed'
             with self.lock:
                 self.dead.add(child)
-            child.kill()
         finally:
-            self.arrived.append((child, time.monotonic(), None))
+            # 書き込みが詰まっていても、読み取り側から止めれば専用スレッドが後始末に進める。
+            self._kill(child)
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
+            self.arrived.append((child, time.monotonic(), reason))
+            self._wake()
+
+    def _wake(self):
+        try:
+            self.queue.put_nowait(('wake',))
+        except queue.Full:
+            pass                         # すでに待ち行列に入っている項目で起きる
 
     def _receive(self, child, rest):
         """届いている出力を読み、停止・失敗なら無効にする。lock の中で呼ぶ。(行の残り, 届いた内容) を返す。
@@ -415,9 +478,15 @@ class VapShadow:
                     continue
                 if message.get('type') == 'fatal':
                     self.dead.add(child)
+                    messages.append(message)
+                    return None, messages
                 elif message.get('type') == 'error':
-                    # 番号が無ければ、その worker のいまの流れの失敗とみなす（_drain も同じ）。
-                    self.dead.add((child, str(message.get('id') or self.stream)))
+                    # 番号なしの失敗は、受信時にその worker で開いていた流れに固定する。
+                    stream_id = message.get('id')
+                    if stream_id is None and child is self.child and self.base is not None:
+                        stream_id = message['id'] = str(self.stream)
+                    if stream_id is not None:
+                        self.dead.add((child, str(stream_id)))
                 messages.append(message)
             if rest is None:
                 self.dead.add(child)
@@ -426,19 +495,40 @@ class VapShadow:
             self.dead.add(child)
             raise
 
-    def _gone(self, child):
+    def _gone(self, child, reason='worker stopped'):
         if child is self.child:
-            self.child = None
-            self._drop_stream()
+            with self.lock:
+                self.child = self.latest = None
+                self.base = None
+            self.mic_buf = b''
             self.sent = self.got = 0
             self.arrivals.clear()
-            self.last_error = 'worker stopped'
+            if not self.stopping:
+                self.last_error = reason
+                self._schedule_restart()
+            self._kill(child)
+            try:
+                child.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                child.stdin.close()
+            except (OSError, ValueError):
+                pass
 
     def _drain(self):
         while self.arrived:
             child, at, message = self.arrived.popleft()
-            if message is None:
-                self._gone(child)
+            if message is None or isinstance(message, str):
+                if message is not None and child is self.child:
+                    self.errors += 1
+                self._gone(child, message or 'worker stopped')
+                with self.lock:
+                    self.dead.discard(child)
+                    self.dead.difference_update([source for source in self.dead
+                                                 if isinstance(source, tuple) and source[0] is child])
+            elif child is not self.child:
+                continue
             elif message.get('type') == 'prediction':
                 key = (int(message['id']), message['seq'])
                 pos, heard, unknown = self.arrivals.pop(key, (None, None, None))
@@ -448,13 +538,17 @@ class VapShadow:
                 self.frames.append((pos, unknown, round((at - heard) * 1000), message['frame']))
                 if key[0] == self.stream and self.base is not None:
                     self.got = key[1] + 1
-                    self.latest = (pos, heard, unknown, self.got * FRAME / SR,
+                    context = self.got * FRAME / SR
+                    self.latest = (pos, heard, unknown, context,
                                    message['frame']['p_bins'][0], (child, str(key[0])))
+                    if child not in self.dead and context >= self.HEARD_S:
+                        self.retry_delay = self.restart_delay_s
             elif message.get('type') in ('error', 'fatal'):
                 self.errors += 1
-                self.last_error = str((message.get('error') or {}).get('message'))[:200]
-                # 流れの番号が無い失敗は、worker 全体の失敗とみなす。
-                if child is self.child and message.get('id') in (None, str(self.stream)):
+                if message['type'] == 'fatal':
+                    self._gone(child, 'worker fatal error')
+                elif message.get('id') == str(self.stream):
+                    self.last_error = 'worker stream error'
                     self._drop_stream()
 
     # ---- 記録 ----
@@ -496,7 +590,7 @@ class VapShadow:
                   if pos - self.BEFORE_S * SR < at <= end]
         row = {'time': item['time'], **rec, 'format': FORMAT,
                **{name: item[name] for name in ('playback_ago_s', 'context_s')},
-               'frames': frames}
+               'worker_restarts': self.restarts, 'frames': frames}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, 'a', encoding='utf-8') as out:
             out.write(json.dumps(row, ensure_ascii=False) + '\n')
@@ -516,7 +610,13 @@ def open_shadow(config, resolve, directory, token):
                '--threads', str(int(config.get('vap_threads', 2)))]
     if shutil.which('nice'):            # 音声の合成・認識より後に回す
         command = ['nice', '-n', '10'] + command
-    shadow = VapShadow(command, directory, token)
+    delay = config.get('vap_restart_delay_s', VapShadow.RESTART_DELAY_S)
+    try:
+        delay = float(delay)
+    except (TypeError, ValueError, OverflowError):
+        delay = VapShadow.RESTART_DELAY_S
+    shadow = VapShadow(command, directory, token, restart_enabled=config.get('vap_restart_enabled', True),
+                       restart_delay_s=delay)
     shadow.start()
     log.info('VAP shadow recording to %s', shadow.path)
     return shadow
