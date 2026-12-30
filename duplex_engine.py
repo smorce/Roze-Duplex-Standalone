@@ -61,6 +61,8 @@ ATD_TURN_ORDER = (BG_SILENT, BG_SPEAK, '<|background_third_party|>', TAKEN, BACK
                   EAGER, RESUMED, END)
 # 相づちの再生中でも訂正音声として残す chunk。ATD がユーザーの声と判定したものだけ。
 ACK_KEEP = (TAKEN, USER_SPEAK)
+# ATD がユーザーの声と判定した印（decode_chain.VOICE_TOKENS と同じ）。
+VOICE_EVENTS = (TAKEN, USER_SPEAK, RESUMED, BACKCHANNEL)
 ACK_LABELS = {TAKEN: 'T', USER_SPEAK: 'u', '<|background_user_silent|>': 's',
               '<|background_third_party|>': 'x', BACKCHANNEL: 'b'}
 
@@ -228,6 +230,9 @@ FILLER_PREFIXES = ('うーん', 'うん', 'そうね', 'そうか', 'ええと',
 # ATD の chunk（320ms ごと）がこの秒数来なければ、マイクが止まったとみなす。
 MIC_STALL_S = 1.0
 
+# ATD は、無音が続けば遅くともこの chunk 数で END を出す（TurnStateMachine の max_silent_chunks）。
+ATD_END_CHUNKS = 6
+
 # 作り直しても返答が空だったときに話す文節。
 EMPTY_REPLY = ('ごめん、うまく答えられなかったわ。', 'もう一回言って？')
 
@@ -259,6 +264,14 @@ def chat_message(role, text, *, turn=0, reply=0, kind='', chat_id=None, state=''
     return message
 
 
+def _levels(data):
+    """20ms ごとの音の大きさ（RMS）。"""
+    samples = array.array('h', data[:len(data) // 2 * 2])
+    size = SR // 50
+    return [math.sqrt(sum(x * x for x in samples[i:i + size]) / size)
+            for i in range(0, len(samples) - size + 1, size)]
+
+
 def has_speech(pcm, reference, floor=40.0):
     """pcm に、背景より明らかに大きい音が 20ms でもあるか。
 
@@ -266,20 +279,54 @@ def has_speech(pcm, reference, floor=40.0):
     小さい声も拾う側へ倒す。雑音を拾っても、下書きを捨てて作り直すだけで済む。
     背景は、pcm と reference の静かな所と、声の大きさの 5% のうち、最も小さいものとみなす。
     """
-    def levels(data):
-        samples = array.array('h', data[:len(data) // 2 * 2])
-        size = SR // 50
-        return [math.sqrt(sum(x * x for x in samples[i:i + size]) / size)
-                for i in range(0, len(samples) - size + 1, size)]
-
-    fresh = levels(pcm)
+    fresh = _levels(pcm)
     if not fresh:
         return False
-    heard = sorted(levels(reference[-5 * SR * 2:]))
+    heard = sorted(_levels(reference[-5 * SR * 2:]))
     background = [sorted(fresh)[len(fresh) // 5]]
     if heard:
         background += [heard[len(heard) // 10], heard[int(len(heard) * 0.9)] * 0.05]
     return max(fresh) >= max(floor, min(background) * 2.5)
+
+
+class VoiceEnd:
+    """マイクの声が最後にあった位置（VapShadow.received と同じ、受け取ったサンプル数）を追う。
+
+    背景の決め方は has_speech と同じ。背景の雑音が大きい間は「声あり」に倒れ、早期確定をしない側になる。
+    """
+    FLOOR = 40.0
+
+    def __init__(self):
+        self.levels = collections.deque(maxlen=250)     # 直近 5 秒
+        self.rest = b''
+        self.received = 0
+        self.starts = collections.deque(maxlen=8)       # 届いた時刻 − 位置。処理が詰まると大きくなる
+        self.at = None              # 声があった最後の 20ms の終わり。まだ声が無ければ None
+
+    def feed(self, pcm, received):
+        size = SR // 50
+        data = self.rest + pcm
+        start = received - len(data) // 2
+        fresh = _levels(data)
+        self.rest = data[len(fresh) * size * 2:]
+        self.received = received
+        self.starts.append(time.monotonic() - received / SR)
+        self.levels.extend(fresh)
+        if not fresh:
+            return
+        heard = sorted(self.levels)
+        background = min(heard[len(heard) // 10], heard[int(len(heard) * 0.9)] * 0.05)
+        limit = max(self.FLOOR, background * 2.5)
+        for index in range(len(fresh) - 1, -1, -1):
+            if fresh[index] >= limit:
+                self.at = start + (index + 1) * size
+                break
+
+    def ago_ms(self):
+        """声が止まってからの実時間。直近で最も早く届いたマイク音声を基準にし、転送の遅れは含まない。"""
+        if self.at is None:
+            return None
+        return round((time.monotonic() - min(self.starts) - self.at / SR) * 1000)
 
 
 class LatencyTrace:
@@ -475,6 +522,8 @@ class EndAudit:
     閉じず、元の猶予の終わりまで観測する。fast があって resumed なら、短縮したための誤 END。
     1 回の短縮で fast が付くのは、確定に使った END の 1 件だけ（先行する EAGER や、数え直しになった
     END は、同じ所まで観測するが付かない）。
+    event が early の記録は、ATD の END を待たずに確定した早期 END。ATD の判定ではないので確信度は無い。
+    voice_ms は、通常ターンの確定に使った END / 早期 END で、声が止まってから確定までの実時間。
     shadow は確信度から決めた仮 grace、sh_result / sh_saved はそれで確定していた場合の結果。
     """
 
@@ -547,7 +596,7 @@ class EndAudit:
                 'quiet': None if self.gap else self.quiet, 'resumed': None, 'by': None, 'outcome': None,
                 'waited': None, 'next': None, 'shadow': shadow_grace(p2),
                 'sh_result': None, 'sh_saved': None,
-                'fast': None, 'fast_p': None, 'fast_ms': None}
+                'fast': None, 'fast_p': None, 'fast_ms': None, 'voice_ms': None}
 
     @_audit_only
     def expire(self, chunk, waiting):
@@ -559,12 +608,37 @@ class EndAudit:
             self._close(lambda rec: chunk - rec['chunk'] >= self.window, 'expired', chunk)
 
     @_audit_only
-    def shorten(self, end, chunk, until, p, ms):
+    def shorten(self, end, chunk, until, p, ms, voice_ms=None):
         """end の END を、VAP の予測で短縮して確定した。元の猶予が終わる until まで、再開を見続ける。"""
         self.until = until
         for rec in self.open:
             if (rec['event'], rec['chunk']) == ('end', end):
                 rec['fast'], rec['fast_p'], rec['fast_ms'] = chunk - end, round(p, 3), ms
+                rec['voice_ms'] = voice_ms
+
+    @_audit_only
+    def early(self, chunk, until, p, voice_ms):
+        """ATD の END を待たずに確定した。chunk は最後に判定した chunk。until まで再開を見続ける。"""
+        self.until = until
+        rec = {**self._record(chunk, END, None, None, b'', 'turn'), 'event': 'early', 'quiet': None,
+               'rms': None, 'prev_rms': None, 'shadow': None,
+               'fast': 0, 'fast_p': round(p, 3), 'fast_ms': 0, 'voice_ms': voice_ms}
+        self.open.append(rec)
+        if self.shadow is not None:
+            self.shadow.opened(rec)
+
+    @_audit_only
+    def extend(self, until):
+        """早期 END の後に ATD の END が来た。元の猶予の終わりが until に決まった。"""
+        if self.until is not None:
+            self.until = until
+
+    @_audit_only
+    def full(self, end, voice_ms):
+        """end の END を、猶予の満了で確定した。"""
+        for rec in self.open:
+            if (rec['event'], rec['chunk']) == ('end', end):
+                rec['voice_ms'] = voice_ms
 
     @_audit_only
     def settle(self, chunk):
@@ -597,7 +671,8 @@ class EndAudit:
     def _close_now(self, rec, outcome, chunk):
         rec['outcome'] = outcome
         rec['waited'] = None if chunk is None else chunk - rec['chunk']
-        rec['sh_result'], rec['sh_saved'] = shadow_result(rec, rec['shadow'])
+        if rec['shadow'] is not None:
+            rec['sh_result'], rec['sh_saved'] = shadow_result(rec, rec['shadow'])
         self.records = (self.records + [rec])[-self.keep:]
         if self.shadow is not None:
             self.shadow.closed(rec)
@@ -614,7 +689,7 @@ class EndAudit:
             for key in ('kind', 'event', 'chunk', 'p', 'p2', 'p_end', 'p_eager', 'raw',
                         'rule', 'rms', 'prev_rms', 'quiet', 'resumed', 'by', 'outcome',
                         'waited', 'next', 'shadow', 'sh_result', 'sh_saved',
-                        'fast', 'fast_p', 'fast_ms')))
+                        'fast', 'fast_p', 'fast_ms', 'voice_ms')))
 
     def summary(self):
         counts = {key: dict(value) for key, value in self.counts.items()}
@@ -1587,7 +1662,8 @@ class DuplexEngine:
                  first_clause_max_tokens=10, turn_draft_enabled=True,
                  pre_ack_enabled=False, pre_ack_min_chunks=4, pre_ack_every=2,
                  pre_ack_margin_s=0.35, reply_batch_chars=0, reply_whole_chars=0,
-                 vap_shadow=None, vap_grace_threshold=None, vap_grace_chunks=1):
+                 vap_shadow=None, vap_grace_threshold=None, vap_grace_chunks=1,
+                 vap_strong_p=None, vap_quiet_ms=160):
         self.atd = atd
         self.session = session
         self.synth = synth
@@ -1604,6 +1680,17 @@ class DuplexEngine:
         self.vap_grace_chunks = max(1, vap_grace_chunks)
         self.end_heard = (0, 0.0)       # 最後の END の (マイクの位置, 判定した時刻)
         self.vap_commits = 0
+        # 早期 END と即確定。声が止まって vap_quiet_ms 以上たち、予測が 2 フレーム続けて
+        # vap_strong_p 未満なら、ATD の END も猶予も待たない。None なら使わない。
+        self.vap_strong_p = vap_strong_p if self.vap_grace_threshold is not None else None
+        self.vap_quiet = max(1, round(vap_quiet_ms * SR / 1000))
+        self.voice_end = VoiceEnd()
+        self.early_ends = 0
+        # 早期 END の後、ATD の合図をどう読み替えるか（_after_early_end）。'talking': ATD はまだ同じ発話の
+        # 途中とみなしている / 'ended': 遅れて END が出て、元の猶予の終わりを待っている / None: 読み替えない。
+        self.early_state = None
+        self.resumed_early = False      # いまの合図は、早期 END の後の再開か（続く _barge_in が使う）
+        self.ack_keep = ACK_KEEP        # いまの訂正で、相づちの再生中も残す chunk の印
         # 短縮して確定したターンで、元の猶予が終わる chunk。それまでの話し続けは、返答の生成や再生が
         # どこまで進んでいても訂正として扱う。過ぎたか、短縮していなければ None。
         self.grace_until = None
@@ -1719,6 +1806,8 @@ class DuplexEngine:
         # 送出待ちの音声を先に取り消す。合成済みでも、この後に古い会話の音声は送らない。
         self.synth.cancel()
         self.grace_until = None
+        self.early_state = None
+        self.resumed_early = False
         if self.close_held:
             self.close_held = False
             self.session.finish_model_turn()    # 返答は終わっている。履歴には残す
@@ -1853,11 +1942,13 @@ class DuplexEngine:
             return
         if self.vap_shadow is not None:
             self.vap_shadow.mic(pcm)
+            self.voice_end.feed(pcm, self.vap_shadow.received)
         if self.mic_gate and self.playing and not self.playing_pause:
             # 回り込み対策の逃げ道（既定 off）。切っている間は ATD に届けない。
             self.echo_dropped += len(pcm)
             return
         self.atd_buf += pcm
+        self._commit_before_end()       # ATD の判定（1 回 100ms 前後）を待たせないよう、先に見る
         while True:
             # ATD の chunk 境界は一定ではない（先頭だけ 15ms の overhang を含む）。
             take = self.atd.available_samples(self.chunk) - self.fed
@@ -1866,6 +1957,7 @@ class DuplexEngine:
             step, self.atd_buf = self.atd_buf[:take * 2], self.atd_buf[take * 2:]
             self.fed += take
             self._step_atd(step)
+            self._commit_before_end()   # 語尾の入った chunk の判定を待っていたとき
         self._keep_tail(pcm)
         self._feed_gemma()
 
@@ -1912,6 +2004,8 @@ class DuplexEngine:
         result = self.atd.step(step, playing=self.playing)
         event = getattr(result, 'decoded_token', None)
         self.stepped_at = time.monotonic()
+        if self.early_state is not None:
+            event = self._after_early_end(event)
         # 終端の到着や再生の終わりを pump より先に知ることがある。発話の扱いを決める前に確かめる。
         self._finish_heard_reply()
         if self.generation_done and event in (TAKEN, RESUMED, END, EAGER):
@@ -1986,7 +2080,10 @@ class DuplexEngine:
         else:
             self.tick_buf = b''
             self._keep_asr_tail(step)
+        end = self.policy.end_pending
         if self.mode == 'user' and self.policy.due(self.chunk):
+            if self.vap_shadow is not None:
+                self.end_audit.full(end, self.voice_end.ago_ms())
             self._finalize_user()
         else:
             self._commit_early(self.chunk)
@@ -2002,10 +2099,12 @@ class DuplexEngine:
         相づちの再生中を全部溜めると、スピーカーから回った相づち自身を訂正音声として
         モデルに聞かせてしまう（実測で確認）。一方で全部捨てると、相づちに重なった
         訂正の数字（「3本」など）が抜け、訂正が失敗する（破棄 0.9 秒以上で 3/20）。
+        早期 END の後の再開では、ATD は発話の途中とみなしたままなので、声の印の種類を問わず残す。
         """
         if self.ack_playing if during_ack is None else during_ack:
-            self.ack_trail += ACK_LABELS.get(event, '-')
-            if event not in ACK_KEEP:
+            keep = event in self.ack_keep
+            self.ack_trail += ACK_LABELS.get(event, '+' if keep else '-')
+            if not keep:
                 self.ack_dropped += len(step)
                 return
             self.ack_kept += len(step)
@@ -2432,6 +2531,7 @@ class DuplexEngine:
         if not self.pre_ack_sent and self.pre_ack_skip > 0:
             self.pre_ack_skip -= 1
         self.pre_ack_sent = False
+        self.resumed_early = False
         self.turn_start_chunk = self.chunk
         self.chat_turn += 1
         self.chat_corrected = False
@@ -2462,42 +2562,123 @@ class DuplexEngine:
         self.generation_done = False
 
     @property
+    def _vap_may_commit(self):
+        """VAP の予測で確定を早めてよいターンか。早期 END・即確定・猶予の短縮のすべてが、ここを通る。
+
+        訂正の収集中は対象外。先行相づちは猶予いっぱいを使って鳴り終わる長さなので、出したターンも対象外
+        （END が取り消されても、相づちはもう鳴っている）。
+        """
+        return self.mode == 'user' and not self.collecting and not self.pre_ack_sent
+
+    @property
     def awaiting_vap(self):
         """猶予の途中で、短縮できる予測が届くのを待っているか。"""
-        return (self.vap_grace_threshold is not None and self.mode == 'user'
+        return (self.vap_grace_threshold is not None and self._vap_may_commit
                 and self.policy.end_pending is not None)
+
+    @property
+    def awaiting_early_end(self):
+        """声が止まっていて、早期 END にできる予測が届くのを待っているか。
+
+        語尾が ATD の判定前の chunk に入っている間は、その判定を先に待つ。待たずに確定すると、後から
+        出る「声」が語尾のことか、話の再開かを区別できない。
+        """
+        voice = self.voice_end
+        return (self.vap_strong_p is not None and self._vap_may_commit
+                and self.policy.end_pending is None and voice.at is not None
+                and voice.received - voice.at >= max(self.vap_quiet, len(self.atd_buf) // 2))
+
+    def _strong_prediction(self):
+        """声が止まって vap_quiet 以上たち、VAP が「話し終えた」と強く示しているなら、その予測。無ければ None。"""
+        voice = self.voice_end
+        if self.vap_strong_p is None or voice.at is None or voice.received - voice.at < self.vap_quiet:
+            return None
+        return self.vap_shadow.settled(voice.at, self.vap_strong_p)
+
+    def _low_prediction(self):
+        """END から vap_grace_chunks 後までを聞いた、猶予を短縮できる予測。無ければ None。"""
+        # tools/vap_table.py の「判定から N chunk 後の予測」と同じフレームから使う。
+        after = self.end_heard[0] + round(self.vap_grace_chunks * CHUNK_S * SR) - VAP_FRAME
+        p = self.vap_shadow.still_talking(after)
+        return p if p is not None and p < self.vap_grace_threshold else None
+
+    def _commit_before_end(self):
+        """早期 END。声が止まり、VAP が「話し終えた」と強く示したら、ATD の END を待たずに確定する。"""
+        if not self.awaiting_early_end or self._strong_prediction() is None:
+            return
+        if self.turn_draft and has_speech(self.tick_buf + self.atd_buf, self.session.user_audio()):
+            return
+        with self.vap_shadow.lock:          # _commit_early と同じく、確定の直前に取り直す
+            p = self._strong_prediction()
+            if p is None:
+                return
+            self.early_state = 'talking'
+        chunk, voice_ms = self.chunk - 1, self.voice_end.ago_ms()
+        self.early_ends += 1
+        log.info('early end by vap (p=%.3f, %dms after the voice)', p, voice_ms)
+        self.grace_until = chunk + ATD_END_CHUNKS + self.policy.grace_chunks
+        self.vap_shadow.judging(0)          # 記録の 0ms は、ここまでに届いた音声の終わり
+        self.end_audit.early(chunk, self.grace_until, p, voice_ms)
+        # ATD がまだ判定していない音声は、声と判定されたら丸ごと訂正に入れる。発話には同じ長さの無音を足す。
+        rest = bytes(len(self.atd_buf))
+        self.tick_buf += rest
+        if self.asr_stream is not None:
+            self.asr_stream.feed(rest)
+        if not self.turn_draft:
+            self.turn_draft_wait = None
+            self._feed_rest()
+        self._finalize_user(0)
+
+    def _after_early_end(self, event):
+        """早期 END の後の ATD の合図を、確定済みのターンに合わせて読み替える。
+
+        遅れて来た EAGER / END は、確定済みの発話のもの。もう一度確定したり、新しいターンを始めたりしない。
+        ATD がユーザーの声と判定したら、印の種類や音量によらず話の再開とする。発話の途中とみなしている間は
+        BG_SPEAK としか出ず、END の後も TAKEN より先に BG_SPEAK が出る。END の後は、元の猶予の終わりまで見る。
+        """
+        if event in VOICE_EVENTS:
+            self.early_state = None
+            self.resumed_early = True
+            return TAKEN if event == TAKEN else RESUMED
+        if event in (EAGER, END):
+            log.info('atd %s chunk=%d after the early end', event, self.chunk)
+            if event == END and self.early_state == 'talking':
+                self.early_state = None
+                if self.grace_until is not None:
+                    self.early_state = 'ended'
+                    self.grace_until = self.chunk + self.policy.grace_chunks
+                    self.end_audit.extend(self.grace_until)
+            return None
+        return event
 
     def _commit_early(self, chunk):
         """VAP が「話し終えている」と示したら、猶予の残りを待たずに確定する。
 
+        「話し終えた」と強く示していれば END の時点で、そうでなければ vap_grace_chunks 後から確定できる。
         chunk は ATD が最後に判定した chunk。予測は音声より数十 ms 遅れて届くので、pump からも見る。
         使える予測が無い間は何もせず、従来どおり猶予の満了で確定する。
         """
-        # 先行相づちは猶予いっぱいを使って鳴り終わる長さなので、出したターンは短縮しない。
-        if not self.awaiting_vap or self.pre_ack_sent:
+        if not self.awaiting_vap:
             return
         end = self.policy.end_pending
-        if not self.vap_grace_chunks <= chunk - end < self.policy.grace_chunks:
-            return
-        heard, judged = self.end_heard
-        # tools/vap_table.py の「判定から N chunk 後の予測」と同じフレームから使う。
-        after = heard + round(self.vap_grace_chunks * CHUNK_S * SR) - VAP_FRAME
-        p = self.vap_shadow.still_talking(after)
-        if p is None or p >= self.vap_grace_threshold:
-            return
+        read = self._strong_prediction
+        if read() is None:
+            read = self._low_prediction
+            if not self.vap_grace_chunks <= chunk - end < self.policy.grace_chunks or read() is None:
+                return
         if self.turn_draft and has_speech(self.tick_buf, self.session.user_audio()):
             return      # 下書きの後に声らしい音がある。話し続けかどうかは ATD の判定を待つ
         # ここまでの間に VAP が停止・失敗したかもしれない。その読み取りが割り込めない所で取り直して確定する。
         with self.vap_shadow.lock:
-            p = self.vap_shadow.still_talking(after)
-            if p is None or p >= self.vap_grace_threshold:
+            p = read()
+            if p is None:
                 return
             self.policy.end_pending = None
-        ms = round((time.monotonic() - judged) * 1000)
+        ms = round((time.monotonic() - self.end_heard[1]) * 1000)
         self.vap_commits += 1
         log.info('grace shortened by vap (p=%.3f, %d chunks, %dms after end)', p, chunk - end, ms)
         self.grace_until = end + self.policy.grace_chunks
-        self.end_audit.shorten(end, chunk, self.grace_until, p, ms)
+        self.end_audit.shorten(end, chunk, self.grace_until, p, ms, self.voice_end.ago_ms())
         if not self.turn_draft:
             # 満了まで待てば無音だけになる残りに、まだ語尾が入っていることがある。
             self.turn_draft_wait = None
@@ -2511,6 +2692,8 @@ class DuplexEngine:
         """
         if self.grace_until is not None:
             self.grace_until = None
+            if self.early_state == 'ended':
+                self.early_state = None
             self.end_audit.abandon(self.chunk - 1)
         if self.close_held:
             self.close_held = False
@@ -2539,7 +2722,8 @@ class DuplexEngine:
         self.correction_buf = b''
         self.correction_pending = b''
         self.correction_frozen = False
-        log.info('turn committed (grace %d chunks)', shortened or self.policy.grace_chunks)
+        log.info('turn committed (grace %d chunks)',
+                 self.policy.grace_chunks if shortened is None else shortened)
         if drafted:
             self.turn_drafts_used += 1
             log.info('turn draft committed (%d clauses ready)', len(clauses))
@@ -2604,6 +2788,8 @@ class DuplexEngine:
         self.partial_deadline = (self.correction_started + self.partial_draft_after_s
                                  if self.partial_draft_after_s > 0 else None)
         self.ack_playing = ack is not None
+        self.ack_keep = VOICE_EVENTS if self.resumed_early else ACK_KEEP
+        self.resumed_early = False
         self.ack_started = False
         self.ack_since = time.monotonic()
         self.ack_trail = ''
@@ -2839,6 +3025,7 @@ class DuplexEngine:
     def pump(self):
         """マイクの到着と切り離して、返答の生成を実時間で進める（EngineServer が定期実行）。"""
         self._commit_early(self.chunk - 1)
+        self._commit_before_end()
         if self.grace_until is not None and time.monotonic() - self.stepped_at > MIC_STALL_S:
             self._end_shortened_grace()     # マイクが止まり、元の猶予の終わりが来ない
         if (self.mode != 'model' and not self.turn_draft) or self.generation_done \
@@ -3028,6 +3215,7 @@ class DuplexEngine:
         return {'mode': self.mode, 'playing': self.playing, 'chunk': self.chunk,
                 'playback_pending': self.playback_pending,
                 'grace_cancelled': self.policy.grace_cancelled, 'vap_commits': self.vap_commits,
+                'early_ends': self.early_ends,
                 'barge_ins': self.policy.barge_ins,
                 'backchannels': self.policy.backchannels, 'echo_dropped_bytes': self.echo_dropped,
                 'ack_playing': self.ack_playing, 'ack_dropped_bytes': self.ack_dropped,
@@ -4003,9 +4191,9 @@ class EngineServer:
     def _pump_loop(self):
         while True:
             # 最初の音声を合成へ渡すまでの間だけ細かく見る（token が届き次第、合成へ渡す）。
-            # 猶予を短縮できる予測を待つ間も同じ。
+            # 猶予の短縮や早期 END にできる予測を待つ間も同じ。
             time.sleep(0.01 if self.engine.bursting or self.engine.awaiting_reply
-                       or self.engine.awaiting_vap else 0.05)
+                       or self.engine.awaiting_vap or self.engine.awaiting_early_end else 0.05)
             if self.client is None:
                 continue
             with self.state:
@@ -4310,7 +4498,10 @@ def main():
                           vap_shadow=vap_shadow,
                           vap_grace_threshold=(float(config.get('vap_grace_threshold', 0.3))
                                                if config.get('vap_grace_enabled', True) else None),
-                          vap_grace_chunks=int(config.get('vap_grace_chunks', 1)))
+                          vap_grace_chunks=int(config.get('vap_grace_chunks', 1)),
+                          vap_strong_p=(float(config.get('vap_strong_p', 0.1))
+                                        if config.get('vap_early_end_enabled', True) else None),
+                          vap_quiet_ms=int(config.get('vap_quiet_ms', 160)))
     if asr_streaming and transcriber is not None:
         transcriber.on_partial = engine.on_asr_partial
 

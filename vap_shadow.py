@@ -84,6 +84,18 @@ def to_track(wav):
     return np.clip(np.rint(signal), -32768, 32767).astype('<i2')
 
 
+def usable(shadow, prediction, after):
+    """prediction の、240〜720ms 先にユーザーが話している確率。使えなければ None（still_talking を参照）。"""
+    if prediction is None or shadow.stopping or shadow.telling:
+        return None
+    pos, heard, unknown, context, bins, source = prediction
+    if (source[0] is not shadow.child or not shadow.dead.isdisjoint((source[0], source))
+            or pos <= after or unknown is not None
+            or context < shadow.HEARD_S or time.monotonic() - heard > shadow.FRESH_S):
+        return None
+    return bins[1]
+
+
 class VapShadow:
     QUEUE = 1000                # engine からの受け渡し。あふれた分は捨てる
     MAX_BEHIND = 37             # worker がこのフレーム数（約 3 秒）遅れたら、流れを作り直す
@@ -136,6 +148,7 @@ class VapShadow:
         # 出どころの (worker, 流れの番号))。いまの流れの予測だけを置き、流れが終わったら None に戻す
         # （_drop_stream）。丸ごと差し替え、engine は読むだけなので、ロックは要らない。
         self.latest = None
+        self.before = None          # latest の 1 つ前の予測（settled が 2 フレーム続いたかを見る）
         # 停止・失敗を読み取った worker と、流れ (worker, 番号)。読み取りと同じ lock の中で足す。
         # 流れも worker と組にする。交代した前の worker の失敗を、いまの流れに及ぼさないため。
         # 処理待ちの予測が後から latest に入っても、使うときに出どころで弾く（still_talking）。
@@ -193,15 +206,22 @@ class VapShadow:
         古い予測、再生音声が不明だった流れの予測、聞き始めて間もない予測は使わない。
         返した値は、直後に無効になりうる。確定に使うときは、lock の中で取り直して、そのまま確定する。
         """
-        latest = self.latest
-        if latest is None or self.stopping or self.telling:
+        return usable(self, self.latest, after)
+
+    def settled(self, after, limit):
+        """続いた 2 フレームの予測がどちらも limit 未満なら、新しい方の値。それ以外は None。
+
+        使える条件は still_talking と同じ。after より後まで聞いている必要があるのは、新しい方だけ。
+        """
+        latest = self.latest            # 先に読む。間に差し替わっても、下の位置の確認で弾かれる
+        before = self.before
+        p = usable(self, latest, after)
+        if p is None or p >= limit or before is None:
             return None
-        pos, heard, unknown, context, bins, source = latest
-        if (source[0] is not self.child or not self.dead.isdisjoint((source[0], source))
-                or pos <= after or unknown is not None
-                or context < self.HEARD_S or time.monotonic() - heard > self.FRESH_S):
+        if before[0] != latest[0] - FRAME or before[5] != latest[5]:
             return None
-        return bins[1]
+        q = usable(self, before, after - FRAME)
+        return p if q is not None and q < limit else None
 
     def stats(self):
         return {'written': self.written, 'predictions': self.predictions, 'streams': self.streams,
@@ -539,6 +559,7 @@ class VapShadow:
                 if key[0] == self.stream and self.base is not None:
                     self.got = key[1] + 1
                     context = self.got * FRAME / SR
+                    self.before = self.latest
                     self.latest = (pos, heard, unknown, context,
                                    message['frame']['p_bins'][0], (child, str(key[0])))
                     if child not in self.dead and context >= self.HEARD_S:

@@ -139,6 +139,29 @@ def shortened(rows, grace_ms):
     return '\n'.join(out) + '\n'
 
 
+def early_ends(rows):
+    """ATD の END を待たずに確定した早期 END の結果。誤りは、元の猶予の内に話が再開した件。"""
+    rows = [r for r in rows if r.get('format') == FORMAT and r['event'] == 'early']
+    known = [r for r in rows if r['outcome'] in ('resumed', 'committed')]
+    wrong = sum(r['outcome'] == 'resumed' for r in known)
+    return '早期 END %d 件 / 誤った早期 END: %d/%d%s、結果不明 %d 件\n' % (
+        len(rows), wrong, len(known), '（件数不足）' if len(known) < MIN_TRIALS
+        else '（%.0f%%）' % (100 * wrong / len(known)), len(rows) - len(known))
+
+
+def voice_to_commit(rows):
+    """声が止まってから確定までの実時間を、確定のしかたごとに出す。"""
+    groups = defaultdict(list)
+    for r in rows:
+        if r.get('format') == FORMAT and r.get('voice_ms') is not None:
+            how = ('早期 END' if r['event'] == 'early' else '猶予の満了' if r['fast'] is None
+                   else 'END で即確定' if r['fast'] == 0 else '猶予の短縮')
+            groups[how].append(r['voice_ms'])
+    return '声が止まってから確定まで: %s\n' % (', '.join(
+        '%s 中央値 %dms（%d 件）' % (how, median(ms), len(ms)) for how, ms in sorted(groups.items()))
+        or '記録なし')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('logs', nargs='+')
@@ -147,7 +170,8 @@ def main(argv=None):
     rows, broken = load(args.logs)
     left = defaultdict(int)
     good = []
-    for row in rows:
+    # 早期 END は ATD の判定ではないので、判定と予測を突き合わせる表には入れない。
+    for row in (row for row in rows if row['event'] != 'early'):
         reason = usable(row)
         if reason:
             left[reason] += 1
@@ -166,6 +190,9 @@ def main(argv=None):
             median(lags), lags[int(len(lags) * 0.95)], lags[-1], len(lags)))
     print('\n### 実際に短縮した結果\n')
     print(shortened(rows, args.grace * CHUNK_MS))
+    if any(row['event'] == 'early' for row in rows):
+        print(early_ends(rows))
+    print(voice_to_commit(rows))
     for ms in (0, CHUNK_MS, 2 * CHUNK_MS):
         print('\n### 判定から %dms 後の予測（ユーザー側）\n' % ms)
         unknown = sum(frame_at(row, ms) is not None and known_at(row, ms) is None for row in good)

@@ -78,6 +78,12 @@ vap_restart_delay_s = 1.0
 vap_grace_enabled = true
 vap_grace_threshold = 0.3
 vap_grace_chunks = 1
+# 早期 END。声が止まって vap_quiet_ms 以上たち、VAP の予測が 2 フレーム（160ms）続けて vap_strong_p
+# 未満なら、ATD の END を待たずに確定する。END が先に来た場合も、猶予を待たずに確定する。
+# vap_early_end_enabled = false で上の短縮だけに戻る。vap_grace_enabled = false なら、どちらも止まる。
+vap_early_end_enabled = true
+vap_strong_p = 0.1
+vap_quiet_ms = 160
 # engine 起動前に必要な空き VRAM。未指定なら transformers 経路は 20、
 # magnitude 経路（engine 側 6GB 程度）は 10。
 # min_free_vram_gib = 20
